@@ -1,58 +1,79 @@
-# Development notes
+# Development Guide (Frame Tint v2)
 
-## Build and run from a checkout
+## Building on the Steam Frame
 
-On the headset:
-
-```
-bash scripts/build.sh                  # build/driver_frametint.so, build/ftgrab, build/ftoverlay
-bash install.sh                        # installs the build, venv, driver registration, launcher
+```bash
+bash scripts/build.sh          # builds build/driver_frametint.so, build/ftgrab, build/ftoverlay
+bash install.sh                # builds, installs into ~/.local/share/frametint, registers driver
 ```
 
-After changing only Python (`src/server/*.py`), copy the file to `~/.local/share/frametint/lib/` and restart Frame Tint.
-After changing `ftoverlay` or `ftgrab`: `bash scripts/build.sh && install -m 755 build/ftoverlay build/ftgrab ~/.local/share/frametint/bin/`.
-After changing the **driver**: reinstall and restart SteamVR (it is loaded into `vrserver`).
+### Vulkan GPU Compose Shader (`compose.comp`)
+`scripts/build.sh` automatically checks for `glslc` or `glslangValidator`.
+- If found, it compiles `src/overlay/compose.comp` → `build/compose.spv` → `build/compose_spv.hpp` and compiles `ftoverlay` with `-DFT_HAS_VULKAN_COMPOSE`.
+- If neither tool is installed, `ftoverlay` builds cleanly without the compute shader and uses the CPU Lab→RGB + Vulkan staging upload path (`FTS1`).
 
-Run in a terminal to see everything printed (stop the launcher version first with `~/.local/bin/frametint-stop`):
+### Fast Iteration Loop
+- **Python changes (`src/frametint/`):**
+  ```bash
+  cp -rf src/frametint ~/.local/share/frametint/lib/
+  ```
+- **C/C++ changes (`ftgrab`, `ftoverlay`):**
+  ```bash
+  bash scripts/build.sh && install -m 755 build/ftgrab build/ftoverlay ~/.local/share/frametint/bin/
+  ```
+- **Driver changes (`driver_frametint.cpp`):** Reinstall and restart `steamvr.service`.
 
+Run interactively in a terminal (stop the launcher first with `~/.local/bin/frametint-stop`):
+
+```bash
+set -a && . ~/.config/frametint/frametint.conf && set +a
+PYTHONPATH=~/.local/share/frametint/lib ~/.local/share/frametint/venv/bin/python -m frametint
 ```
-cd ~/.local/share/frametint/lib && set -a && . ~/.config/frametint/frametint.conf && set +a && ../venv/bin/python live_server.py
+
+---
+
+## Running Offline Unit Tests (PC or Headset)
+
+No headset, SteamVR, or GPU is required for the core unit tests (config parsing, SLERP pose interpolation, `PoseBuffer`, binary IPC protocols, and model auto-detection):
+
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
-`live_server.py` also takes `--stdin` (read right-camera frames from a pipe, for testing with a fake or recorded source), and
-`FT_OVERLAY=0` runs without the in-headset panel (status page only). `FT_GRAB`, `FT_GRAB_LEFT` and `FT_OVERLAY_CMD` replace the
-helper commands, which is how the author tested off the headset with fake grabbers feeding recorded frames and a fake
-`ftoverlay` that speaks the pipe protocol. `ftoverlay.cpp` was also compile-checked against `openvr.h` on a PC.
+You can also run the full Python pipeline off-headset with recorded frames via `--stdin`, `FT_OVERLAY=0`, `FT_GRAB=...`, and `FT_OVERLAY_CMD=...`.
 
-The status page (`http://<headset address>:8000`) prints per-step timings: straighten, follow, memory, edges, vivid, picture,
-panel, left eye; pictures made versus pictures reaching the panel; head-tracking rate; and pairs of left/right frames out of step.
+---
 
-## Measured on the author's headset
+## Diagnostics & Profiling
 
-- Cameras: about 30 usable frames per second; the two front cameras expose at the same instant (0.6 ms apart).
-- Color model (256 input): about 200-240 ms per answer, 3.5-4 answers per second, with everything else running.
-- Display: the first versions made only 8 pictures per second because the display work had no core of its own. With a core
-  of its own, the panel hand-off in a helper thread and small image cuts: 28 pictures/s at 640 wide, 22-24 at 960 (one camera),
-  24-26 at 960 with one view per eye.
-- Outlines (FastSAM-s): about 340 ms on one fast core, 500-670 ms on the two slow cores.
-- Heat: the hottest sensor read 60 C early in a session with audible fans; long sessions were not measured.
+- **Web status page (`http://<headset-ip>:8000` or `/stats`):** Reports camera FPS, color answer FPS/ms, memory fill %, FastSAM count/ms, per-stage composer timings (`straighten`, `follow`, `memory`, `edges`, `vivid`, `steady`, `upsize`, `picture`, `panel`, `left eye`), head-pose FPS/age, and `ftoverlay` delivery diagnostics (`p95_gap_ms`, `max_gap_ms`, `submit_ms`, `bad_poses`).
+- **Live tuning (headset localhost only):**
+  ```bash
+  curl "http://127.0.0.1:8000/set?vivid=1.6&steady=0.25&balance=0.5&fovea=1"
+  ```
 
-## Tried and abandoned (please do not retry without a new idea)
+---
 
-- **ncnn with Vulkan** crashed. **NPU access**: closed (Valve uses it for eye tracking). Everything is CPU with ONNX Runtime.
-- A see-through color wash over the headset's own passthrough (`FT_TINT`): it does not line up.
-- `SetOverlayRaw` for the main picture: it flickers (a Vulkan texture path is used instead).
-- A memory that resets on change; brightening the input to fix the model's orange cast (the cast is **not** caused by dim
-  pictures; white balance fixes it well enough).
-- Small student colorization models trained on a PC GPU with the big DDColor as teacher (9,600 COCO photos, a U-Net from scratch
-  and a MobileNetV2-based one): both came out as a sepia filter. It would need far more photos and probably another loss.
+## Measured Baseline (Steam Frame, Snapdragon 8 Gen 3)
 
-## Ideas for optimization and improvement
+- Tracking cameras: ~30 usable long-exposure fps (left/right exposed within ~0.6 ms).
+- DDColor-Tiny INT8 (256×256, 4 fast cores): ~200–240 ms (~3.5–4 answers/s).
+- FastSAM-s: ~340 ms (1 fast core) / ~550 ms (2 slow cores).
+- Display pipeline (CPU compose): ~24–28 fps at 640–960 wide; GPU compose (`FTL1`) eliminates CPU Lab→RGB, upscaling, and SBS copy overhead.
 
-- Move the final color mixing (Lab to RGB, upscaling, side-by-side assembly) to the GPU inside `ftoverlay`.
-- Interpolate head poses instead of taking the nearest 100 Hz sample; try `FT_POSE_LAG=0.01`.
-- Add the delivery-evenness report described in `KNOWN_ISSUES.md` (stutter) and look at heat throttling over long sessions.
-- A faster or better color model; or a model that predicts a few colors per region instead of per pixel.
-- Make the memory position-aware (it is by direction only), and speed up the response to new or fast-moving things.
-- Check the left eye's colors on hands, and the corner artifacts of the one-view-per-eye mode.
-- Test on other headsets and SteamOS versions and report what breaks.
+---
+
+## Known Dead Ends (Avoid Retrying Without a New Angle)
+
+- **ncnn + Vulkan on Steam Frame:** Crashed; **NPU access** is closed (reserved for eye tracking).
+- **See-through color tint (`FT_TINT`):** Does not align with the headset's native monochrome passthrough (removed in v2).
+- **`SetOverlayRaw` for main view:** Flickers; always use Vulkan `SetOverlayTexture`.
+- **Small L1/L2 distilled student models (9.6k COCO images):** Collapse toward sepia; requires a much larger dataset + perceptual/adversarial/classification loss.
+
+---
+
+## Next Ideas
+
+1. **Position-aware color memory:** Current 360° map is direction-only (parallax causes drift when walking). A coarse depth or multi-view voxel/surfel cache would improve stability while moving around a room.
+2. **Gaze-prompted EdgeSAM:** Combine `FT_FOVEA=1` gaze coordinates with EdgeSAM (Apache-2.0, pure CNN) to segment the exact object you're looking at in <50 ms.
+3. **Async double-buffered Vulkan fences in `ftoverlay`:** Replace per-frame `vkWaitForFences` with per-slot fences so frame N+1 can prepare while frame N's transfer/compute finishes.

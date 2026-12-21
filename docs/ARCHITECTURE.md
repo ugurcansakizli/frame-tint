@@ -1,126 +1,100 @@
-# Architecture
+# Architecture (Frame Tint v2)
 
-Everything runs on the Steam Frame (SteamOS, aarch64, Snapdragon 8 Gen 3, 8 CPU cores: 0-1 slow, 2-7 fast).
+Frame Tint runs on the Valve Steam Frame (SteamOS, `aarch64`, Snapdragon 8 Gen 3: cores 0–1 efficiency, cores 2–7 performance) with optional LAN offload of the colorization model to a PC GPU.
 
+## High-Level Data Flow
+
+```text
+XRService (Valve, owns cameras)                    vrserver (SteamVR)
+  captures into V4L2 dma-bufs                        loads driver_frametint.so
+           |                                                  |
+           |  pidfd_getfd (allowed: vrserver is parent)       |
+           |                                                  v
+           |                                   /run/user/<uid>/frametint/cameras.sock
+           v                                                  | (SCM_RIGHTS)
+     [dma-bufs] <--------- dup fds --------- ftgrab (C) ------+  (1 process per camera)
+                                               | "FTG1" + uint8 gray on stdout (~30 fps)
+                                               v
+                                  python -m frametint (src/frametint/)
+                                  - PoseBuffer (100 Hz SLERP interpolation)
+                                  - Colorizer thread (cores 4-7): ONNX or Remote PC
+                                  - ColorMemory (360 deg equirectangular Lab map)
+                                  - Outliner thread (core 3 / 0-1): FastSAM-s
+                                  - Composer thread (core 2): follow + memory + snap + steady
+                                  - LeftEye thread (core 3, stereo): DIS flow color transfer
+                                               |
+                                               | /dev/shm/frametint-view (3 ring slots)
+                                               | + pipe header ("FTL1" Lab or "FTS1" RGBA)
+                                               v
+                                         ftoverlay (C++ / Vulkan)
+                                         - Vulkan compute (compose.comp): Lab->sRGB + SBS
+                                           (or Vulkan staging upload fallback for RGBA)
+                                         - SteamVR overlay + dashboard UI + controller input
+                                         - stdout (52-byte records): FTC1, FTP1, FTE1, FTA1,
+                                           FTT1, FTQ1, FTD1 -> back to Python
 ```
- XRService (Valve, owns the cameras)                 vrserver (SteamVR)
-   captures into dma-buf buffers                       loads driver_frametint.so
-            |                                                |
-            |   pidfd_getfd (allowed: vrserver is XRService's parent)
-            |                                                v
-            |                                  cameras.sock (SCM_RIGHTS)
-            v                                                |
-        [camera buffers] <---- fds ---- ftgrab (C) ----------+   one process per camera
-                                           | gray frames on stdout ("FTG1")
-                                           v
-                          live_server.py (Python, the main program)
-                          rectify -> color model -> memory/follow/snap -> compose
-                                           | picture slot number ("FTS1", pixels in shared memory)
-                                           v
-                          ftoverlay (C++, an OpenVR background app) --> SteamVR overlay in the headset
-                                           |  stdout: head pose "FTP1", ack "FTA1", on/off "FTT1", quit "FTQ1"
-                                           +--> back to live_server.py
-```
 
-## Components
+---
 
-| Path | What it is |
+## Codebase Layout
+
+### Native Components (`src/`)
+
+| Path | Role |
 |---|---|
-| `src/driver/driver_frametint.cpp` | A device-less SteamVR driver loaded into `vrserver`. Lends the tracking cameras' capture buffers to `ftgrab`. |
-| `src/ftgrab/ftgrab.c` | Asks the driver for buffers, maps them, picks the long-exposure frames and streams them as gray images. |
-| `src/overlay/ftoverlay.cpp` | OpenVR background app: shows the picture as an overlay, publishes head pose, owns the dashboard panel and the controller toggle. |
-| `src/overlay/canvas.*`, `dash_ui.hpp` | A tiny software rasterizer with TrueType text (from Passthrough PiP) and the dashboard panel's drawing. |
-| `src/server/live_server.py` | The main program: all image processing, plus a small status web page. |
-| `launcher/` | Start/stop scripts and the desktop entry. |
-| `share/` | Resources used by `ftoverlay`: SteamVR Input action manifest and default binding, fonts, icon. |
+| `src/common/fd_protocol.hpp`, `fd_protocol_c.h` | Shared C++/C wire structs (`FT_MAGIC`, `BufferRequest`, `BufferReply`) for camera buffer lending. |
+| `src/common/xrservice.hpp` | Finds `vrserver`'s `XRService` child, parses its open log for `/dev/video*` camera nodes, and queries V4L2 dma-buf fds. |
+| `src/driver/driver_frametint.cpp` | Device-less SteamVR driver loaded into `vrserver`. Verifies peer UID (`SO_PEERCRED`) and `/proc/<pid>/exe == <root>/bin/ftgrab` before duplicating V4L2 dma-buf fds via `pidfd_getfd`. |
+| `src/ftgrab/ftgrab.c` | Requests dma-buf fds from the driver, maps them `PROT_READ`, auto-detects true row stride, separates alternating long/short exposures, checks for torn frames, and streams `FTG1` gray frames. |
+| `src/overlay/compose.comp` | GLSL 450 Vulkan compute shader that reads compact uint8 `L` + half-res `(a, b)` from the staging buffer, performs accurate D65 `Lab -> sRGB` conversion, and writes mono or IPD-shifted stereo SBS directly into the overlay `VkImage`. |
+| `src/overlay/ftoverlay.cpp` | OpenVR `VRApplication_Background` app. Manages Vulkan ping-pong textures, optional compute pipeline, HMD pose & eye-gaze streaming, SteamVR dashboard panel, controller toggle, and 4-second frame-delivery diagnostics. |
+| `src/overlay/canvas.*`, `dash_ui.hpp` | Anti-aliased software rasterizer (Atkinson Hyperlegible TrueType text) for the SteamVR dashboard panel. |
 
-## Getting the camera frames without root
+### Python Package (`src/frametint/`)
 
-The tracking cameras belong to Valve's `XRService`, which captures into shared dma-buf buffers. Reading them needs a
-copy of XRService's file descriptors (`pidfd_getfd`). With Yama `ptrace_scope = 1` the kernel only allows that to an
-ancestor, and XRService runs as a child of `vrserver`. So a driver loaded into `vrserver` does the copying and hands the
-descriptors to `ftgrab` over a `SOCK_SEQPACKET` unix socket (`/run/user/<uid>/frametint/cameras.sock`, `SCM_RIGHTS`).
-This is the method of Passthrough PiP for Steam Frame; `driver_frametint.cpp` is adapted from its driver.
+| Module | Role |
+|---|---|
+| `config.py` | Immutable `Config` dataclass (parsed from env/CLI) and thread-safe `TuneState` for live `/set` tuning. |
+| `geometry.py` | Calibration loader (`/persist/xrservice.json`), Kannala-Brandt fisheye rectify maps, shared `rotation_homography()`, and `PoseBuffer` with quaternion SO(3) SLERP + linear translation interpolation. |
+| `ipc.py` | Binary framing (`FTG1`, `FTV2`, `FTS1`, `FTL1`, and 52-byte overlay records) plus `ProcessManager` for clean child termination on `SIGINT`/`SIGTERM`/Quit. |
+| `models/base.py` | `ColorizerBackend` and `SegmenterBackend` abstract interfaces. |
+| `models/onnx_colorizer.py` | Pluggable ONNX Runtime colorizer supporting `ddcolor`, `siggraph17`, and `rgb` adapters with tensor-shape auto-detection. |
+| `models/remote_colorizer.py` | Optional LAN PC offload client (`pc/colorize_server.py`) with automatic 5-second backoff and seamless fallback. |
+| `models/fastsam.py` | `FastSAMSegmenter` (320×256 YOLOv8-seg ONNX). |
+| `color_ops.py` | Contrast stretching + thread-local CLAHE, guided filter/upsampling, watershed `Regions`, object-level `paint_things`, `tanh` chroma boost, and head-compensated `SteadyFilter`. |
+| `memory.py` | 1024×512 equirectangular `ColorMemory`, `ColorFollower` (homography + DIS flow), `ThingTracker`, and `FoveaPlanner`. |
+| `pipeline.py` | `FrameTintPipeline` and `LeftEyeWorker` orchestrating all pinned threads and shared-memory ring slots. |
+| `web.py` | Status dashboard (`/`), JSON metrics (`/stats`), localhost-only live tuning (`/set`), and MJPEG stream (`/stream`). |
 
-The driver lends narrowly: only to the same user, only if the caller's `/proc/<pid>/exe` is the installed `ftgrab`
-(`<root>/bin/ftgrab`, the root being where the driver library itself lives), and only the capture buffers of tracking
-cameras, which it finds itself (XRService's log names each camera's `/dev/video` node; `VIDIOC_QUERYBUF` lists the buffers).
-Messages are defined in `src/common/fd_protocol.hpp` (C++) and `fd_protocol_c.h` (C); the two must keep identical sizes.
+---
 
-Camera indices (from `/persist/xrservice.json`): 0 = `slam_right`, 1 = `slam_left` (both 1056x1024 fisheye, Kannala-Brandt
-model, fx about 327, front-facing, 106 mm apart, each turned about 29 degrees outward and 21-24 degrees down),
-2 = `upper_left`, 3 = `upper_right` (640x480). The cameras alternate a long exposure (a normal picture) with a short one
-(nearly black, for controller tracking), so about 30 usable frames per second. `ftgrab` tells them apart by brightness
-and frame-number parity, and works out the true row pitch of the buffer (it is not always what the camera reports) by
-choosing the candidate that makes neighbouring rows most alike. The cameras pause when the headset is not worn.
+## Binary Protocols
 
-## Stream and message formats
+### `ftgrab` stdout (`FTG1`)
+Repeated frames: 24-byte little-endian header `("FTG1", uint32 w, uint32 h, uint32 seq, double ts_monotonic)` followed by `w * h` uint8 grayscale bytes.
 
-**`ftgrab` stdout**: repeated records: 24-byte header (`"FTG1"`, `uint32` width, `uint32` height, `uint32` frame
-number, `double` time as `CLOCK_MONOTONIC` seconds when the grabber saw the frame), then `width*height` gray bytes.
+### `ftoverlay` stdin (little-endian)
+- **`FTV2`**: `"FTV2"`, `uint32 w`, `uint32 h`, `uint32 pinned`, `float[12]` (3×4 HMD matrix), then `w * h * 4` RGBA bytes inline.
+- **`FTS1`**: `"FTS1"`, `uint32 w`, `uint32 h`, `uint32 pinned`, `float[12]`, `uint32 slot` — RGBA bytes live in slot `slot` of `FT_SHM` (`/dev/shm/frametint-view`, 3 slots, stride `w * h * 4`).
+- **`FTL1`** (v2 GPU compose): `"FTL1"`, `uint32 out_w`, `uint32 out_h`, `uint32 pinned`, `float[12]`, `uint32 slot`, `uint32 ab_w`, `uint32 ab_h`, `uint32 shift_flags` (`low16 = eye_shift`, `bit16 = stereo`), `float vivid`, `float pad`. Inside `FT_SHM[slot]`:
+  - `right_L`: `eye_w * eye_h` uint8 bytes at offset `0`
+  - `right_ab`: `ab_w * ab_h * 2` uint8 bytes (`clip(round(ab + 128), 0, 255)`) at offset `eye_w * eye_h`
+  - If `stereo == 1`: `left_L` and `left_ab` follow immediately in the same layout.
 
-**`ftoverlay` stdin** (little endian):
-- `"FTV1"`, `uint32 w`, `uint32 h`, then `w*h*4` RGBA bytes.
-- `"FTV2"`, `w`, `h`, `uint32 pinned`, 12 `float` (3x4 head matrix the picture belongs to), then RGBA bytes. With `pinned`
-  the panel is placed in the room where the head was at that moment, so SteamVR keeps it lined up with the room between pictures.
-- `"FTS1"`, `w`, `h`, `pinned`, 12 floats, `uint32 slot`: like FTV2 but the pixels are slot `slot` of the shared-memory
-  file named by `FT_SHM` (`/dev/shm/frametint-view`, 3 slots), so no pixels cross the pipe.
+### `ftoverlay` stdout (fixed 52-byte records, atomic on Linux pipes)
+- **`FTC1`** + `uint32 caps`: emitted once at startup (`bit 0` = Vulkan GPU Lab→sRGB compute shader active).
+- **`FTP1`** + `float[12]`: 3×4 standing-universe HMD pose (~100 Hz).
+- **`FTE1`** + `float[3]`: eye-tracked foveation direction `(valid, x/-z, y/-z)` relative to head (~100 Hz when `gaze` enabled).
+- **`FTA1`**: emitted after each frame is submitted to SteamVR (releases the SHM slot).
+- **`FTT1`** + `float on`: `1.0` = ON, `0.0` = OFF (pauses all worker threads).
+- **`FTQ1`**: Quit pressed in dashboard (triggers `ProcessManager.terminate_all()`).
+- **`FTD1`** + `float[5]`: 4-second delivery diagnostics `(max_gap_ms, p95_gap_ms, avg_submit_ms, bad_poses, fps)`.
 
-**`ftoverlay` stdout** (with the `poses` argument): fixed 52-byte records: `"FTP1"` + 12 floats (head pose, about 100 Hz),
-`"FTA1"` (a picture has been handed to SteamVR; the sender waits for it before reusing a slot), `"FTT1"` + float
-(1 = switched on, 0 = off, from the controller or dashboard), `"FTQ1"` (Quit pressed in the dashboard panel), and with
-`gaze` `"FTE1"` + 3 floats after each pose (valid, then where the eyes look relative to the head as x/-z and y/-z).
+---
 
-`ftoverlay` arguments: `<panel width m> <distance m> <opacity> [poses] [sbs] [gaze]`; environment `FT_TEXEL`, `FT_SHM`, `FT_SHARE`.
+## Camera & Coordinate Conventions
 
-## Eye tracking (`FT_FOVEA=1`)
-
-A background app gets the gaze from `IVRSystem::GetEyeTrackedFoveationCenter` (per-eye NDC; undone through each eye's
-projection matrix, NDC y up). It answers about 100 times a second on the Frame. The SteamVR Input route (an
-`eyetracking` action bound to `/user/eyes_ext/input/gaze_ext`) loads without errors but returns no data to a
-background app. Every `FT_FOVEA_EVERY`-th color answer runs the model on a `FT_FOVEA_DEG` square of the straightened
-picture centred on the gaze (moved to the frame's head turn); that answer is laid with a soft edge over the newest
-whole-view answer (turned to the same frame) and written to the color memory with double weight inside the area.
-Colouring only the looked-at thing and leaving the rest grey was tried and dropped: losing the periphery is worse.
-
-## The color pipeline (`live_server.py`)
-
-Threads, each pinned to its own cores (configurable):
-
-1. **reader** (and **reader_left**): reads `ftgrab` output, keeps the newest frame, attaches the head pose nearest to
-   `now - FT_POSE_LAG` (a frame reaches Python a little after it was exposed).
-2. **colorer** (cores 4-7): rectifies the camera image to a 115-degree view, runs the color model (a gray image in, Lab a/b
-   out, 256x256 input), then removes part of the picture's overall color cast (`FT_BALANCE`, white balance by subtracting the
-   median a/b of the answer, smoothed over answers). About 3.5-4 answers per second on the author's unit.
-3. **Color memory** (`Memory`): colors stored by direction in the room as a 1024x512 equirectangular map (a, b,
-   brightness, confidence), written with the head pose of each answer. Where a spot no longer looks like what was
-   remembered (a hand, a moved thing), the newest answer replaces it.
-4. **Follower**: carries the newest answer's colors onto the newest camera frame: undoes the head turn since the answer's frame
-   with a homography, then follows what else moved with DIS optical flow.
-5. **composer** (core 2): per camera frame, blends memory and followed colors, snaps colors to edges (watershed patches,
-   guided filter), optionally to whole things (**outliner**, FastSAM-s outlines a few times a second: one color per thing),
-   boosts saturation (`FT_VIVID`, a `tanh` curve), converts 8-bit Lab to RGB with a lookup table for brightness and sends
-   the picture to `ftoverlay`. Colors are worked out at 320x240 and upscaled; brightness is always the full-size newest frame.
-6. **LeftEye** (core 3, with `FT_STEREO=1`): the left camera, rectified to the same forward view, borrows the right eye's
-   colors from one picture ago moved with DIS flow between the left and right views, then a guided filter. Left and right
-   frames are paired by the grabbers' timestamps (within 12 ms). The two views go side by side, each shifted by
-   `(IPD/2) / panel width` of the picture width so far things are straight ahead of each eye.
-
-Conventions (verified on real pictures): a rectified pixel `(u, v)` maps to the head direction `((u-cx)/f, -(v-cy)/f, -1)`,
-world = `R * d`. The left camera's direction comes from `axes(cad camera 0) x axes(cameras[1].extrinsics)`; the `cad` entry
-for camera 1 is about 3.3 degrees off and must not be used. The camera has about 1028 pixels across the 115-degree view,
-so a 960-wide picture is close to its real detail.
-
-## Display
-
-`ftoverlay` joins SteamVR as a **background app** (`VRApplication_Background`): unlike an overlay app it never starts
-SteamVR itself (a `vrserver` started outside the Frame's gamescope session keeps the session from starting; this is a
-finding from Passthrough PiP). Pictures are handed over as Vulkan textures, two used in turn, so the panel never shows a
-half-updated picture. `SetOverlayRaw` flickers and is only used for the small dashboard panel. `VROverlayFlags_SideBySide_Parallel`
-works on the Frame (left half to the left eye); the texel aspect must be 1.0 (SteamVR already halves the shape; 0.5 squashes it
-and makes trapezoids when the head tilts).
-
-The **dashboard panel** is a dashboard overlay with mouse input, drawn by `canvas.cpp` (`dash_ui.hpp` has the layout).
-The **controller toggle** is a SteamVR Input action (`share/input/actions.json`; default binding: double-tap `View` on the
-left controller). Both switch the picture on and off through the same function and tell `live_server.py` with `FTT1`, which
-pauses all processing threads.
+- Front cameras in `/persist/xrservice.json`: index `0` = `slam_right`, index `1` = `slam_left` (1056×1024 Kannala-Brandt fisheye, ~106 mm baseline, ~30 Hz usable long-exposure frames).
+- Rectified pixel `(u, v)` maps to head-space ray `((u - cx) / f, -(v - cy) / f, -1)`, and world direction `R @ d`.
+- Left-camera orientation is computed as `axes(cad[0]) @ axes(cameras[1].extrinsics)` because `cad[1]` is ~3.3° off on the Steam Frame.
+- With `VROverlayFlags_SideBySide_Parallel`, `FT_TEXEL` must be `1.0` (SteamVR halves the panel aspect internally).

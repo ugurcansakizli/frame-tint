@@ -1,0 +1,130 @@
+#version 450
+// Vulkan compute shader for Frame Tint v2:
+// Combines full-resolution uint8 grayscale luminance with half-resolution CIE Lab (a, b),
+// performs Lab -> sRGB conversion, and optionally assembles side-by-side stereo with IPD eye shift.
+//
+// Input storage buffer layout (FTL1):
+//   [0 .. eye_w*eye_h)                         : right eye uint8 gray
+//   [eye_w*eye_h .. + ab_w*ab_h*2)             : right eye uint8 (a+128, b+128) interleaved
+//   if stereo != 0:
+//     [+0 .. eye_w*eye_h)                      : left eye uint8 gray
+//     [+eye_w*eye_h .. + ab_w*ab_h*2)          : left eye uint8 (a+128, b+128) interleaved
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer InBytes {
+    uint words[];
+};
+
+layout(rgba8, binding = 1) writeonly uniform image2D outImg;
+
+layout(push_constant) uniform Params {
+    int out_w;
+    int out_h;
+    int eye_w;
+    int eye_h;
+    int ab_w;
+    int ab_h;
+    int eye_shift;
+    int stereo;
+} pc;
+
+float read_u8(int byte_idx) {
+    uint w = words[byte_idx >> 2];
+    uint shift = uint((byte_idx & 3) << 3);
+    return float((w >> shift) & 0xFFu);
+}
+
+// sRGB gray [0..1] -> CIE L* [0..100]
+float srgb_gray_to_L(float g) {
+    float lin = (g <= 0.04045) ? (g / 12.92) : pow((g + 0.055) / 1.055, 2.4);
+    float f = (lin > 0.008856) ? pow(lin, 1.0 / 3.0) : (7.787 * lin + 16.0 / 116.0);
+    return 116.0 * f - 16.0;
+}
+
+float lab_inv_f(float t) {
+    const float d = 6.0 / 29.0;
+    return (t > d) ? (t * t * t) : (3.0 * d * d * (t - 4.0 / 29.0));
+}
+
+float linear_to_srgb(float c) {
+    c = clamp(c, 0.0, 1.0);
+    return (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+vec3 lab_to_srgb(float L, float a, float b) {
+    float fy = (L + 16.0) / 116.0;
+    float fx = fy + a / 500.0;
+    float fz = fy - b / 200.0;
+    // D65 reference white
+    float X = 0.95047 * lab_inv_f(fx);
+    float Y = 1.00000 * lab_inv_f(fy);
+    float Z = 1.08883 * lab_inv_f(fz);
+    // XYZ -> linear sRGB
+    float r =  3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z;
+    float g = -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z;
+    float bl = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
+    return vec3(linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(bl));
+}
+
+vec2 sample_ab(int base_off, float u, float v) {
+    float fx = clamp(u * float(pc.ab_w) - 0.5, 0.0, float(pc.ab_w - 1));
+    float fy = clamp(v * float(pc.ab_h) - 0.5, 0.0, float(pc.ab_h - 1));
+    int x0 = int(floor(fx));
+    int y0 = int(floor(fy));
+    int x1 = min(x0 + 1, pc.ab_w - 1);
+    int y1 = min(y0 + 1, pc.ab_h - 1);
+    float wx = fx - float(x0);
+    float wy = fy - float(y0);
+
+    int i00 = base_off + (y0 * pc.ab_w + x0) * 2;
+    int i10 = base_off + (y0 * pc.ab_w + x1) * 2;
+    int i01 = base_off + (y1 * pc.ab_w + x0) * 2;
+    int i11 = base_off + (y1 * pc.ab_w + x1) * 2;
+
+    vec2 c00 = vec2(read_u8(i00), read_u8(i00 + 1));
+    vec2 c10 = vec2(read_u8(i10), read_u8(i10 + 1));
+    vec2 c01 = vec2(read_u8(i01), read_u8(i01 + 1));
+    vec2 c11 = vec2(read_u8(i11), read_u8(i11 + 1));
+
+    vec2 top = mix(c00, c10, wx);
+    vec2 bot = mix(c01, c11, wx);
+    return mix(top, bot, wy) - vec2(128.0);
+}
+
+void main() {
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    if (gx >= pc.out_w || gy >= pc.out_h) return;
+
+    int l_size = pc.eye_w * pc.eye_h;
+    int ab_size = pc.ab_w * pc.ab_h * 2;
+
+    int sx = gx;
+    int l_off = 0;
+    int ab_off = l_size;
+
+    if (pc.stereo != 0) {
+        if (gx < pc.eye_w) {
+            // Left half -> left eye (shifted left by eye_shift)
+            sx = gx + pc.eye_shift;
+            l_off = l_size + ab_size;
+            ab_off = l_off + l_size;
+        } else {
+            // Right half -> right eye (shifted right by eye_shift)
+            sx = (gx - pc.eye_w) - pc.eye_shift;
+            l_off = 0;
+            ab_off = l_size;
+        }
+        if (sx < 0 || sx >= pc.eye_w) {
+            imageStore(outImg, ivec2(gx, gy), vec4(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+    }
+
+    float gray = read_u8(l_off + gy * pc.eye_w + sx) / 255.0;
+    float L = srgb_gray_to_L(gray);
+    vec2 ab = sample_ab(ab_off, (float(sx) + 0.5) / float(pc.eye_w), (float(gy) + 0.5) / float(pc.eye_h));
+    vec3 rgb = lab_to_srgb(L, ab.x, ab.y);
+    imageStore(outImg, ivec2(gx, gy), vec4(rgb, 1.0));
+}
