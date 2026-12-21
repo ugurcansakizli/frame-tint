@@ -1,29 +1,128 @@
-// The Frame Tint dashboard panel: drawn with the small software canvas (from Passthrough PiP, MIT, (c) 2026 Sippbox).
+// Frame Tint v2 in-headset SteamVR dashboard panel (rendered via software Canvas).
+// Adapted from Passthrough PiP for Steam Frame (MIT, (c) 2026 Sippbox).
 #pragma once
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include "canvas.hpp"
 
 namespace dashui {
-constexpr int W = 800, H = 480;
-constexpr float BX0 = 160, BY0 = 215, BX1 = 640, BY1 = 325;   // the big button (top-left origin)
-constexpr float QX0 = 260, QY0 = 345, QX1 = 540, QY1 = 405;   // the quit button
-inline bool InButton(float x, float y) { return x >= BX0 && x <= BX1 && y >= BY0 && y <= BY1; }
-inline bool InQuit(float x, float y) { return x >= QX0 && x <= QX1 && y >= QY0 && y <= QY1; }
-inline void Draw(framepip::Canvas &c, bool on) {
-  using framepip::Color; using framepip::Align;
-  c.Clear({22, 24, 30});
-  c.Text(48, 92, 52, "Frame Tint", {240, 242, 246}, true);
-  c.FillCircle(62, 170, 14, on ? Color{80, 210, 120} : Color{120, 124, 134});
-  c.Text(92, 182, 34, on ? "ON: color view is showing" : "OFF: hidden, processing paused", {220, 224, 232});
-  c.FillRoundRect(BX0, BY0, BX1, BY1, 30, on ? Color{70, 78, 96} : Color{60, 160, 100});
-  c.Text((BX0 + BX1) / 2, (BY0 + BY1) / 2 + 16, 48, on ? "Switch OFF" : "Switch ON", {255, 255, 255}, true, Align::Center);
-  c.FillRoundRect(QX0, QY0, QX1, QY1, 22, {120, 60, 60});
-  c.Text((QX0 + QX1) / 2, (QY0 + QY1) / 2 + 11, 30, "Quit Frame Tint", {255, 255, 255}, true, Align::Center);
-  c.Text(48, 455, 24, "Controller: double-tap View on the left controller (while this menu is closed)", {150, 156, 168});
+
+constexpr int W = 960, H = 680;
+
+struct Rect {
+  float x0, y0, x1, y1;
+  bool Hit(float x, float y) const { return x >= x0 && x <= x1 && y >= y0 && y <= y1; }
+  float cx() const { return (x0 + x1) * 0.5f; }
+  float cy() const { return (y0 + y1) * 0.5f; }
+};
+
+struct State {
+  bool on = true;
+  float vivid = 1.9f;
+  float balance = 0.75f;
+  float steady = 0.20f;
+  bool remote = true;
+  bool fovea = true;
+  bool solid = true;
+  std::string modelName;
+  std::string statusMsg;
+};
+
+// Top action bar
+constexpr Rect kToggleOn  = {500, 32, 740, 102};
+constexpr Rect kQuit      = {760, 32, 920, 102};
+
+// Tuning rows: [label]  [-]  [value]  [+]
+constexpr Rect kVividDec  = {440, 148, 540, 212};
+constexpr Rect kVividInc  = {720, 148, 820, 212};
+
+constexpr Rect kBalDec    = {440, 228, 540, 292};
+constexpr Rect kBalInc    = {720, 228, 820, 292};
+
+constexpr Rect kSteadyDec = {440, 308, 540, 372};
+constexpr Rect kSteadyInc = {720, 308, 820, 372};
+
+// Toggles row
+constexpr Rect kRemoteBtn = {40,  404, 320, 472};
+constexpr Rect kFoveaBtn  = {340, 404, 620, 472};
+constexpr Rect kSolidBtn  = {640, 404, 920, 472};
+
+// Model switcher row
+constexpr Rect kModelPrev = {40,  496, 200, 560};
+constexpr Rect kModelNext = {760, 496, 920, 560};
+
+// Presets + Save row
+constexpr Rect kPreNat    = {40,  584, 240, 646};
+constexpr Rect kPreVivid  = {260, 584, 460, 646};
+constexpr Rect kPreZero   = {480, 584, 680, 646};
+constexpr Rect kSaveBtn   = {700, 584, 920, 646};
+
+inline void DrawBtn(framepip::Canvas &c, const Rect &r, const std::string &label, framepip::Color bg,
+                    float fontSize = 30.f, framepip::Color fg = {255, 255, 255}) {
+  c.FillRoundRect(r.x0, r.y0, r.x1, r.y1, 16, bg);
+  c.Text(r.cx(), r.cy() + fontSize * 0.34f, fontSize, label, fg, true, framepip::Align::Center);
 }
-inline void DrawThumb(framepip::Canvas &c) {            // the dock icon: three overlapping color discs
+
+inline void DrawRow(framepip::Canvas &c, float y0, const std::string &title, float val, const Rect &dec, const Rect &inc) {
   using framepip::Color;
-  c.Clear({22, 24, 30});
-  c.FillCircle(48, 50, 30, {235, 80, 80}); c.FillCircle(80, 50, 30, {80, 200, 110}); c.FillCircle(64, 80, 30, {80, 130, 240});
+  using framepip::Align;
+  c.Text(44, y0 + 44, 32, title, {220, 226, 236});
+  DrawBtn(c, dec, "-", {54, 62, 78}, 42);
+  char buf[32];
+  snprintf(buf, sizeof buf, "%.2f", val);
+  c.Text((dec.x1 + inc.x0) * 0.5f, y0 + 44, 34, buf, {110, 175, 255}, true, Align::Center);
+  DrawBtn(c, inc, "+", {54, 62, 78}, 42);
 }
+
+inline void Draw(framepip::Canvas &c, const State &st) {
+  using framepip::Color;
+  using framepip::Align;
+  c.Clear({18, 21, 28});
+
+  // Header
+  c.Text(44, 78, 46, "Frame Tint v2", {242, 245, 250}, true);
+  c.FillCircle(375, 65, 11, st.on ? Color{68, 210, 122} : Color{130, 134, 146});
+  c.Text(396, 75, 28, st.on ? "ON" : "OFF", st.on ? Color{140, 235, 175} : Color{165, 170, 182}, true);
+  DrawBtn(c, kToggleOn, st.on ? "Switch OFF" : "Switch ON", st.on ? Color{64, 72, 92} : Color{48, 152, 94}, 30);
+  DrawBtn(c, kQuit, "Quit", {135, 54, 54}, 30);
+
+  // Divider
+  c.Line(40, 124, W - 40, 124, 2, {38, 44, 58});
+
+  // Tuning rows
+  DrawRow(c, 148, "Vivid (saturation)", st.vivid, kVividDec, kVividInc);
+  DrawRow(c, 228, "White Balance", st.balance, kBalDec, kBalInc);
+  DrawRow(c, 308, "Steady (response)", st.steady, kSteadyDec, kSteadyInc);
+
+  // Toggles
+  Color onBg{40, 122, 82}, offBg{48, 54, 68};
+  DrawBtn(c, kRemoteBtn, st.remote ? "PC GPU: ON" : "PC GPU: OFF", st.remote ? onBg : offBg, 28);
+  DrawBtn(c, kFoveaBtn, st.fovea ? "Eye Fovea: ON" : "Eye Fovea: OFF", st.fovea ? onBg : offBg, 28);
+  DrawBtn(c, kSolidBtn, st.solid ? "Solid: ON" : "Solid: OFF", st.solid ? onBg : offBg, 28);
+
+  // Model switcher
+  DrawBtn(c, kModelPrev, "< Model", {54, 62, 78}, 26);
+  std::string modelLabel = st.modelName.empty() ? "default model" : st.modelName;
+  if (st.remote) modelLabel = "PC GPU (fallback: " + modelLabel + ")";
+  if (modelLabel.size() > 40) modelLabel = modelLabel.substr(0, 39) + "...";
+  c.Text(W * 0.5f, 526, 24, modelLabel, {225, 232, 244}, true, Align::Center);
+  if (!st.statusMsg.empty())
+    c.Text(W * 0.5f, 554, 20, st.statusMsg, {120, 215, 160}, false, Align::Center);
+  DrawBtn(c, kModelNext, "Model >", {54, 62, 78}, 26);
+
+  // Presets & Save
+  DrawBtn(c, kPreNat, "Natural", {46, 56, 76}, 26);
+  DrawBtn(c, kPreVivid, "Vivid", {46, 56, 76}, 26);
+  DrawBtn(c, kPreZero, "Zero Sepia", {46, 56, 76}, 26);
+  DrawBtn(c, kSaveBtn, "Save Config", {58, 118, 220}, 28);
+}
+
+inline void DrawThumb(framepip::Canvas &c) {
+  c.Clear({22, 24, 30});
+  c.FillCircle(48, 50, 30, {235, 80, 80});
+  c.FillCircle(80, 50, 30, {80, 200, 110});
+  c.FillCircle(64, 80, 30, {80, 130, 240});
+}
+
 }  // namespace dashui

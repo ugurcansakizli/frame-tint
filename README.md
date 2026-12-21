@@ -1,136 +1,110 @@
-# Frame Tint
+# Frame Tint (v2)
 
-Software color passthrough for the Valve Steam Frame, running entirely on the headset.
+Software color passthrough for the **Valve Steam Frame**, running on-headset without root (with optional LAN PC GPU offload).
 
-The Steam Frame's built-in passthrough is black and white. Frame Tint reads the headset's two front tracking cameras,
-guesses colors for them with a neural colorization model (DDColor) on the headset's own CPU, remembers those colors by
-direction in the room using head tracking, and shows the result as an overlay in SteamVR. No PC and no extra camera
-hardware are involved.
-
-## Example
-
-Left: a black-and-white picture from the Frame's front camera. Right: the same picture colored by the color model alone
-(no color memory, edge snapping or outline model, so it is a little rougher than on the headset). The colors are a
-plausible guess by a neural network, not the real colors: walls, wood and skin usually come out right, unusual objects may not.
+The Steam Frame's built-in passthrough cameras are monochrome. Frame Tint borrows the headset's front tracking camera buffers via a minimal SteamVR driver, predicts plausible colors with a neural colorization model, anchors those colors in 3D room direction using head tracking, follows moving objects with optical flow, and displays the live result as a room-pinned SteamVR overlay.
 
 ![Black and white camera pictures next to the color model's output, two examples](docs/images/model-only.jpg)
 
-> **Status: experimental prototype.** It works on the author's headset, with known rough edges
-> (see [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)). The colors are plausible guesses made by a neural network, **not
-> true colors**: a red wall can come out orange, and new or fast-moving things stay grey until the next color answer.
-> Frame Tint is unofficial and not affiliated with Valve. It relies on undocumented SteamVR and SteamOS details, so an
-> update may break it.
+> **Status: experimental prototype (v2 rewrite).** Colors are plausible neural-network guesses, **not true colors**: walls, wood, and skin usually look natural, while unusual objects can shift hue, and fast-moving objects stay muted until the next color pass. Frame Tint is unofficial and not affiliated with Valve; SteamOS or SteamVR updates may break undocumented camera/overlay internals.
 
-## What you get
+---
 
-- A color view of the room, either one flat picture or (experimental) one view per eye from the two front cameras.
-- A **Frame Tint panel in the SteamVR dashboard** with a Switch ON/OFF button and a Quit button.
-- A controller shortcut: double-tap **View** on the left controller to hide or show it (it does not work while the SteamVR
-  menu is open; use the dashboard panel then). Hiding it also pauses the processing, which cools the headset.
-- **No `sudo` needed.** A small SteamVR driver lends the camera buffers to the grabber (same technique as
-  Passthrough PiP for Steam Frame, see Credits).
-- A launcher entry, "Frame Tint", in SteamVR's Launch Program list and the desktop app menu.
+## What's New in v2
+
+- **Modular Python architecture (`src/frametint/`):** Replaced the monolithic ~980-line `live_server.py` with clean modules for config, geometry, pluggable models, color ops, spatial memory, binary IPC, pipeline orchestration, and web UI (`src/server/live_server.py` remains as a thin compatibility entrypoint).
+- **SLERP head-pose interpolation:** Replaced nearest-neighbor 100 Hz pose lookup with SO(3) quaternion SLERP + linear translation interpolation (`PoseBuffer`), removing angular quantization jumps during fast head turns.
+- **Vulkan GPU composition (`compose.comp` + `FTL1`):** When built with `glslc` or `glslangValidator`, `ftoverlay` runs a Vulkan compute shader on the headset's GPU to upsample `ab`, convert `Lab -> sRGB`, and assemble side-by-side stereo directly into the overlay `VkImage`—cutting memory bandwidth by ~3.3x and offloading the CPU. Shared memory (`FTS1`/`FTL1`) is now used for both mono and stereo modes.
+- **Pluggable model backends (`FT_MODEL_TYPE`):** Auto-detects and supports `ddcolor`, `siggraph17` / `eccv16` (much faster pure-CNN alternative), and `rgb` (DeOldify / custom U-Net) ONNX models, plus seamless fallback to the optional PC CUDA helper (`FT_REMOTE`).
+- **Frame-delivery & stutter diagnostics (`FTD1`):** `ftoverlay` measures inter-frame gaps (`p95`, `max`), Vulkan/SteamVR submit latency, and invalid pose counts every 4 seconds and surfaces them in logs and the web status page.
+- **Clean shutdown & C/C++ cleanup:** Tracks and terminates all `ftgrab`/`ftoverlay` child processes cleanly on `SIGINT`, `SIGTERM`, and dashboard Quit; removed dead pre-driver code from `ftgrab.c` and abandoned `FT_TINT` branches.
+
+---
 
 ## Requirements
 
-- A Steam Frame running SteamOS, with SteamVR. Everything is built and run on the headset (aarch64).
-- The headset's own calibration file `/persist/xrservice.json` (it is there on a normal unit).
-- Internet access on the headset during installation (Python packages, models).
-- A way to type commands on the headset: Desktop Mode's terminal, or `ssh steamos@<headset>`.
-- Tools used by the installer: `g++`, `gcc`, `python3` (with `venv`) and `curl`. The installer checks for them and stops with a message if one is missing.
+- Valve Steam Frame running SteamOS (`aarch64`) with SteamVR in `/opt/steamvr`.
+- Factory calibration file `/persist/xrservice.json` (present on stock units).
+- Internet access during install (Python packages in a local venv).
+- Build tools: `g++`, `gcc`, `python3` (with `venv`), `curl`. Optional: `glslc` or `glslangValidator` to enable the Vulkan GPU Lab→sRGB compute shader.
 
-Expect heavy CPU use and a warm headset. The color model uses four of the eight cores.
+---
 
 ## Install
 
-On the headset:
+On the headset (Desktop Mode terminal or `ssh steamos@<headset>`):
 
-```
+```bash
 git clone https://github.com/ugurcansakizli/frame-tint.git
 cd frame-tint
-bash install.sh
+bash install.sh --restart
 ```
 
-The installer builds three small programs, creates a Python environment, registers the camera driver with SteamVR and
-adds the launcher. It writes only inside your home folder (`~/.local/share/frametint`, `~/.local/bin`,
-`~/.config/frametint`). Then:
+*(Omit `--restart` if you prefer to restart SteamVR manually later.)* Everything installs inside your home directory (`~/.local/share/frametint`, `~/.local/bin`, `~/.config/frametint`)—no `sudo` required. The installer builds the camera driver, grabber, and Vulkan-accelerated overlay, registers and enables the driver in SteamVR, copies the models, and adds the **Frame Tint** launcher.
 
-1. **Restart SteamVR once**, so it loads the camera driver (this reloads the whole headset session, like a quick reboot):
-   ```
-   XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus systemctl --user restart steamvr.service
-   ```
-2. Put the headset on and start **Frame Tint** from SteamVR's *Launch Program* list or the desktop app menu.
+Put the headset on, launch **Frame Tint** from SteamVR's *Launch Program* list, and open **`http://frame:8000`** (or `http://<headset-ip>:8000`) from your PC, phone, or in-headset browser to tweak models, vividness, white balance, contrast, and presets live!
 
-**The two models are included** in `models/` (about 108 MB together) and copied by `install.sh`. See [models/README.md](models/README.md) for what they are and their licenses.
+To uninstall everything: `bash uninstall.sh`.
 
-To remove everything: `bash uninstall.sh`.
+---
 
-## Use
+## Usage
 
-- The color view appears in front of you a few seconds after start (the first color answers take a moment).
-- Open the SteamVR dashboard and click the **Frame Tint** panel: **Switch OFF/ON** hides or shows the picture and pauses
-  or resumes the work; **Quit Frame Tint** ends the program.
-- A status page is served at `http://<headset address>:8000` (open it from a PC on the same network). It shows camera
-  rate, color answers per second, timings of each step and whether the two eyes are in step.
-- Settings live in `~/.config/frametint/frametint.conf` (one `NAME=value` per line). They apply the next time you start
-  Frame Tint. The log is `~/.local/state/frametint/frametint.log`.
+- **In-headset controls:**
+  - Open the SteamVR dashboard and select **Frame Tint** to **Switch OFF/ON** (hiding pauses all processing and cools the headset) or **Quit Frame Tint**.
+  - Double-tap **View** on the left controller to toggle visibility while the dashboard is closed.
+- **Web status & preview:** Open `http://<headset-ip>:8000` on any device on the same network to view live camera/color/display FPS, per-stage timings, delivery stutter diagnostics, and an MJPEG preview.
+- **Live tuning (headset localhost only):**
+  ```bash
+  curl "http://127.0.0.1:8000/set?vivid=2.0&balance=0.5&steady=0.25"
+  ```
+- **Config & logs:** `~/.config/frametint/frametint.conf` and `~/.local/state/frametint/frametint.log`.
 
-### Settings
+---
 
-| Setting | Meaning | Default |
+## Settings (`~/.config/frametint/frametint.conf`)
+
+| Setting | Description | Default |
 |---|---|---|
-| `FT_STEREO` | `1`: one view per eye (experimental). `0`: one flat picture from the right camera (more reliable) | shipped config: `0` |
-| `FT_RES` | width of the picture in pixels; 960 is near the camera's real detail, 640 is faster | 640 (shipped config: 960) |
-| `FT_SCALE` | size of the panel: 1 = life size (fills most of the view), 0.5 = half | 0.5 (shipped config: 1) |
-| `FT_VIVID` | how much stronger than the model's own answer the colors are shown (1 = as is) | 1.8 |
-| `FT_BALANCE` | white balance, 0..1: how much of the picture's overall color cast is removed | 0.5 (shipped config: 0.6) |
-| `FT_CONTRAST` | 0..1: photo-like brightness: black blacks, white whites and local contrast (the camera's own picture is flat and milky) | 1 |
-| `FT_MODEL_CONTRAST` | `0` switches off the same contrast correction for the color model's input (with it, the model guesses less orange) | on |
-| `FT_STEADY` | 0..1: how much of each new picture's colors is taken; lower = steadier colors (anything that moves still updates at once) | 0.2 |
-| `FT_SOLID` | `0` switches off keeping averaged colors at full strength (averaging different colors otherwise turns them muddy) | on |
-| `FT_DEGRAIN` / `FT_SHARP` | `1` switches on grain removal (also halves fine detail) / edge-following color enlargement (costs 6 ms, little gain) | off |
-| `FT_ALPHA` | opacity of the panel, 0..1 | 1 |
-| `FT_IPD` | distance between your eyes in metres (used with `FT_STEREO=1`) | 0.063 |
-| `FT_THINGS` / `FT_MEMORY` / `FT_SNAP` / `FT_PIN` | `0` switches off: outline model / color memory / edge snapping / pinning the picture to the room | on |
-| `FT_CORES`, `FT_DISPLAY_CORES`, `FT_LEFT_CORES`, `FT_THINGS_CORES` | which CPU cores each part may use (the headset has 8: cores 2-7 are the fast ones) | `4,5,6,7` / `2` / `3` / `3` (`0,1` with stereo) |
-| `FT_FOVEA` | `1`: more detailed colors where you look, using the headset's eye tracking. Every other color answer looks only at the area around your gaze; the rest of the view keeps its colors | 0 |
-| `FT_FOVEA_DEG` / `FT_FOVEA_EVERY` | width of that area in degrees / one answer in this many is a gaze-area answer | 60 / 2 |
-| `FT_MODEL` | the color model's file name in the models folder | `ddcolor-fast2-8bit-256.onnx` |
-| `FT_REMOTE` | `<PC address>:8765`: use the optional PC helper (large model on the PC's graphics card, see [pc/README.md](pc/README.md)); falls back to the headset model when the PC does not answer | off |
-| `FT_POSE_LAG` | seconds between a camera exposure and the head pose assumed for it | 0.02 |
+| `FT_STEREO` | `0`: mono flat panel from right camera (most reliable). `1`: side-by-side stereo from both front cameras (experimental) | `0` |
+| `FT_RES` | Output width in pixels (`960` is near native camera detail; `640` is faster) | `960` |
+| `FT_SCALE` | Panel angular size (`1` = life-size, `0.5` = half-size) | `1` |
+| `FT_ALPHA` | Panel opacity (`0..1`) | `1` |
+| `FT_IPD` | Interpupillary distance in metres (used with `FT_STEREO=1`) | `0.063` |
+| `FT_PIN` | `1`: pin panel to world pose of each camera frame; `0`: head-locked | `1` |
+| `FT_GPU_COMPOSE` | `1`: use Vulkan compute shader (`FTL1`) in `ftoverlay` when compiled in; `0`: CPU Lab→RGB | `1` |
+| `FT_MODEL` | ONNX color model filename in `~/.local/share/frametint/models/` | `ddcolor-fast2-8bit-256.onnx` |
+| `FT_MODEL_TYPE` | Model I/O adapter: `auto`, `ddcolor`, `siggraph17`, or `rgb` | `auto` |
+| `FT_REMOTE` | Optional PC GPU server `<ip>:8765` (see [pc/README.md](pc/README.md)); falls back to headset model automatically | off |
+| `FT_VIVID` | Chroma boost (`1` = raw model output, `tanh`-clamped) | `1.8` |
+| `FT_BALANCE` | Global white-balance strength (`0..1`) | `0.6` |
+| `FT_CONTRAST` | Photo-like brightness stretch + CLAHE (`0..1`) | `1` |
+| `FT_MODEL_CONTRAST` | `1`: apply contrast stretch to color model input (reduces orange cast) | `1` |
+| `FT_STEADY` | Temporal IIR color smoothing (`0.05..1`; lower = steadier, motion still updates immediately) | `0.2` |
+| `FT_SOLID` | `1`: preserve chroma when averaging colors inside patches/objects | `1` |
+| `FT_DEGRAIN` / `FT_SHARP` | `1`: 3×3 median denoise / full-res guided color upsampling | `0` / `0` |
+| `FT_MEMORY` / `FT_SNAP` / `FT_THINGS` | `0` disables 360° color memory / watershed edge snapping / FastSAM object outlines | `1` / `1` / `1` |
+| `FT_FOVEA` | `1`: eye-tracked high-detail color passes around gaze | `0` |
+| `FT_FOVEA_DEG` / `FT_FOVEA_EVERY` | Gaze crop width in degrees / frequency (1 in N answers) | `60` / `2` |
+| `FT_POSE_LAG` | Seconds between camera exposure and head-pose lookup (SLERP-interpolated) | `0.01` |
+| `FT_CORES`, `FT_DISPLAY_CORES`, `FT_LEFT_CORES`, `FT_THINGS_CORES` | CPU core pinning (cores 0–1 slow, 2–7 fast) | `4,5,6,7` / `2` / `3` / `3` (`0,1` stereo) |
 
-The full list, with explanations, is at the top of [`src/server/live_server.py`](src/server/live_server.py).
+---
 
-## Troubleshooting
+## Documentation
 
-- **Nothing appears / the log says the camera driver is not loaded.** Restart SteamVR (step 1 above), with the headset on.
-- **"camera paused (the headset thinks nobody is wearing it)".** The cameras only run while the headset is worn.
-- **"overlay: could not join SteamVR".** SteamVR must be running first; start Frame Tint from inside SteamVR.
-- **A leftover process after a crash.** Run `~/.local/bin/frametint-stop`.
-- Still stuck? Open an issue with the end of `~/.local/state/frametint/frametint.log`, your SteamOS and SteamVR versions
-  and what the status page says.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system diagram, binary protocols, Vulkan compute path, and Python package layout.
+- [models/README.md](models/README.md): shipped models, pluggable model adapters, and CPU/GPU model tradeoff guide.
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): building, offline unit tests, diagnostics, and optimization roadmap.
+- [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md): open headset/SteamVR quirks and measurements.
+- [pc/README.md](pc/README.md): optional CUDA PC offload helper.
+- [tools/README.md](tools/README.md): recording, benchmarking, and camera diagnostic utilities.
 
-## How it works, and how to help
+---
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the pieces, the data flow, the file protocols between them.
-- [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md): open bugs with everything measured and tried so far. Good places to start.
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): building, running from a checkout, measurements, dead ends, optimization ideas.
-- [`tools/`](tools/README.md): recording and measuring scripts (camera check, benchmark, stereo test).
-- [CONTRIBUTING.md](CONTRIBUTING.md)
+## Credits & License
 
-The project's one hard rule so far: everything runs **on the headset** (no PC offload).
+- **Passthrough PiP for Steam Frame** by Sippbox (MIT; [github.com/Sippbox/frame-passthrough-pip](https://github.com/Sippbox/frame-passthrough-pip)): the `vrserver` dma-buf lender technique, overlay setup, and software dashboard canvas.
+- **DDColor** (Apache-2.0), **FastSAM** (check license before redistribution—see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), OpenCV, ONNX Runtime, NumPy, OpenVR SDK, Khronos Vulkan headers, stb, Atkinson Hyperlegible.
 
-## Credits
-
-- **Passthrough PiP for Steam Frame** by Sippbox (MIT; [github.com/Sippbox/frame-passthrough-pip](https://github.com/Sippbox/frame-passthrough-pip)): the technique of borrowing the
-  camera buffers through a driver inside `vrserver`, plus parts of the driver, the overlay setup and the software
-  canvas used for the dashboard panel are adapted from it.
-- **DDColor** (Apache-2.0), the colorization model. **FastSAM** (listed as AGPL-3.0), the outline model. Both are included, converted, in `models/`.
-- OpenCV, ONNX Runtime, NumPy; the OpenVR SDK headers (BSD-3-Clause), Khronos Vulkan headers (Apache-2.0 OR MIT), stb
-  (public domain), Atkinson Hyperlegible (SIL OFL).
-
-Details and license texts: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Created by [Uğurcan Sakızlı](https://github.com/ugurcansakizli), developed together with Claude (Anthropic), which wrote much of the code and documentation.
-
-## License
-
-[MIT](LICENSE).
+Licensed under [MIT](LICENSE).
