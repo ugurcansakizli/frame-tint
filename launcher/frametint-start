@@ -5,7 +5,8 @@ STATE="$HOME/.local/state/frametint"
 mkdir -p "$STATE"
 PIDF="$STATE/pid"
 LOG="$STATE/frametint.log"
-if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
+# The number may have been reused by another program since, so look at what is running under it.
+if [ -f "$PIDF" ] && tr '\0' ' ' < "/proc/$(cat "$PIDF")/cmdline" 2>/dev/null | grep -q -- '-m frametint'; then
   echo "Frame Tint is already running"
   exit 0
 fi
@@ -15,5 +16,5 @@ export FT_HOME="$ROOT"
 export PYTHONPATH="$ROOT/lib${PYTHONPATH:+:$PYTHONPATH}"
 cd "$ROOT/lib" || exit 1
 echo $$ > "$PIDF"
-: > "$LOG"
+[ -f "$LOG" ] && mv -f "$LOG" "$LOG.1"   # keep the previous run's log: it may say why it stopped
 exec "$ROOT/venv/bin/python" -m frametint >> "$LOG" 2>&1

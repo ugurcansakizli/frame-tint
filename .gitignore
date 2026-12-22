@@ -13,3 +13,9 @@ __pycache__/
 xrservice.json
 device_config.json
 *.pgm
+# what pc/1-start-pc-colors.bat downloads
+pc/tools/
+pc/env/
+pc/DDColor/
+pc/ddcolor-large/
+pc/address.txt

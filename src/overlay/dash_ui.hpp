@@ -19,12 +19,15 @@ struct Rect {
 
 struct State {
   bool on = true;
-  float vivid = 1.9f;
-  float balance = 0.75f;
+  float vivid = 1.8f;
+  float balance = 0.6f;
   float steady = 0.20f;
   bool remote = true;
   bool fovea = true;
   bool solid = true;
+  bool remoteReady = false;  // a PC address is configured
+  bool foveaReady = false;   // started with eye tracking
+  std::string webUrl;
   std::string modelName;
   std::string statusMsg;
 };
@@ -97,8 +100,8 @@ inline void Draw(framepip::Canvas &c, const State &st) {
 
   // Toggles
   Color onBg{40, 122, 82}, offBg{48, 54, 68};
-  DrawBtn(c, kRemoteBtn, st.remote ? "PC GPU: ON" : "PC GPU: OFF", st.remote ? onBg : offBg, 28);
-  DrawBtn(c, kFoveaBtn, st.fovea ? "Eye Fovea: ON" : "Eye Fovea: OFF", st.fovea ? onBg : offBg, 28);
+  DrawBtn(c, kRemoteBtn, !st.remoteReady ? "PC GPU: not set up" : st.remote ? "PC GPU: ON" : "PC GPU: OFF", st.remote ? onBg : offBg, 28);
+  DrawBtn(c, kFoveaBtn, !st.foveaReady ? "Eye Fovea: not set up" : st.fovea ? "Eye Fovea: ON" : "Eye Fovea: OFF", st.fovea ? onBg : offBg, 28);
   DrawBtn(c, kSolidBtn, st.solid ? "Solid: ON" : "Solid: OFF", st.solid ? onBg : offBg, 28);
 
   // Model switcher
@@ -109,6 +112,8 @@ inline void Draw(framepip::Canvas &c, const State &st) {
   c.Text(W * 0.5f, 526, 24, modelLabel, {225, 232, 244}, true, Align::Center);
   if (!st.statusMsg.empty())
     c.Text(W * 0.5f, 554, 20, st.statusMsg, {120, 215, 160}, false, Align::Center);
+  else if (!st.webUrl.empty())
+    c.Text(W * 0.5f, 554, 20, st.webUrl, {150, 170, 200}, false, Align::Center);
   DrawBtn(c, kModelNext, "Model >", {54, 62, 78}, 26);
 
   // Presets & Save

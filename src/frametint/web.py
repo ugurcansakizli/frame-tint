@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import json
 import os
+import secrets
+import shlex
+import socket
+import tempfile
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -120,16 +126,15 @@ function applyUI(t) {
 }
 
 async function sendSet(params) {
-  const qs = new URLSearchParams(params).toString();
-  const r = await fetch('/set?' + qs);
-  if (!r.ok) { showToast('Blocked (private LAN only)', true); return; }
+  const r = await fetch('/set', {method: 'POST', body: new URLSearchParams(params)});
+  if (!r.ok) { showToast('Not changed (' + r.status + ')', true); return; }
   applyUI(await r.json());
 }
 
 function preset(p) { sendSet(p); showToast('Preset applied'); }
 
 async function saveConfig() {
-  const r = await fetch('/save');
+  const r = await fetch('/save', {method: 'POST'});
   if (!r.ok) { showToast('Could not save config', true); return; }
   const j = await r.json();
   showToast(j.ok ? 'Saved to frametint.conf' : ('Error: ' + j.error), !j.ok);
@@ -139,8 +144,16 @@ async function init() {
   const [mResp, tResp] = await Promise.all([fetch('/models'), fetch('/tune')]);
   const models = await mResp.json();
   const sel = document.getElementById('model');
-  sel.innerHTML = models.map(f => '<option value="' + f + '">' + f + '</option>').join('');
-  applyUI(await tResp.json());
+  sel.replaceChildren(...models.map(f => new Option(f, f)));
+  const tune = await tResp.json();
+  applyUI(tune);
+  const need = {remote: 'Set FT_REMOTE in frametint.conf and restart', fovea: 'Set FT_FOVEA=1 in frametint.conf and restart'};
+  Object.keys(need).forEach(k => {
+    if ((tune.available || {})[k] === false) {
+      const el = document.getElementById(k);
+      el.disabled = true; el.parentElement.title = need[k]; el.parentElement.style.opacity = .5;
+    }
+  });
 
   sliders.forEach(k => {
     const el = document.getElementById(k);
@@ -169,11 +182,12 @@ setInterval(async () => {
     rem.className = 'pill' + ((r.remote || '').startsWith('PC:') ? ' ok' : '');
     const el = document.getElementById('s');
     if (r.problem) { el.textContent = 'PROBLEM: ' + r.problem; return; }
+    if (r.paused) { el.textContent = 'switched off in the headset'; return; }
     if (r.age < 0) { el.textContent = 'waiting for camera...'; return; }
     if (r.age > 1.5) { el.textContent = 'camera paused (' + r.age.toFixed(0) + ' s): headset not worn'; return; }
-    const diag = r.delivery ? (' | p95 ' + r.delivery.p95_gap_ms + ' ms, submit ' + r.delivery.submit_ms + ' ms') : '';
+    const diag = r.delivery ? (' | p95 ' + r.delivery.p95_gap_ms + ' ms, submit ' + r.delivery.submit_ms + ' ms, swap ' + r.delivery.swap_ms + ' ms') : '';
     el.textContent =
-      'cam ' + r.cam_fps.toFixed(0) + ' fps | colors ' + r.ans_fps.toFixed(1) + '/s (' + r.model_ms.toFixed(0) + ' ms)' +
+      'cam ' + r.cam_fps.toFixed(0) + ' fps | colors ' + r.ans_fps.toFixed(1) + '/s (' + r.model_ms.toFixed(0) + ' ms' + (r.resting ? ', resting' : '') + ')' +
       ' | mem ' + (r.memory < 0 ? 'off' : r.memory + '%') +
       ' | things ' + (r.things < 0 ? 'off' : r.things + ' (' + r.things_ms.toFixed(0) + ' ms)') +
       ' | ' + r.disp + diag;
@@ -183,8 +197,15 @@ setInterval(async () => {
 </body>"""
 
 
+LOCKED = b"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Frame Tint</title><body style="background:#0b0d10;color:#e8ecf1;font:16px/1.5 system-ui;padding:24px;max-width:36em">
+<h3>This page shows your room, so it needs a key</h3>
+<p>Open the address with <code>?key=...</code> that Frame Tint shows in its SteamVR dashboard panel, in its log
+(<code>~/.local/state/frametint/frametint.log</code>) and in <code>~/.config/frametint/web-key</code>. This browser then remembers it.</p>"""
+
+
 def is_private_client(addr: str) -> bool:
-    """Allow tuning/saving from localhost or private home LAN networks only."""
+    """Localhost or a private home network."""
     try:
         ip = ipaddress.ip_address(addr)
         return ip.is_loopback or ip.is_private or ip.is_link_local
@@ -192,8 +213,54 @@ def is_private_client(addr: str) -> bool:
         return False
 
 
+def is_local_host_header(host: str | None) -> bool:
+    """True for names only a home network resolves (IP addresses, "frame", "frame.local"...).
+
+    A public name here means a website pointed its own domain at the headset to get around the browser's same-origin rule.
+    """
+    if not host:
+        return False
+    name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+    name = name.strip("[]").lower().rstrip(".")
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return "." not in name or name.endswith((".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain"))
+
+
+def load_web_key(setting: str, path: str) -> str:
+    """The key other devices need: FT_WEB_KEY, or one made once and kept in `path`. "" means no key is required."""
+    if setting:
+        return "" if setting.lower() in ("off", "none", "0") else setting
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            key = f.read().strip()
+        if len(key) >= 8:
+            return key
+    except (OSError, UnicodeDecodeError):
+        pass
+    key = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(10))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(key + "\n")
+    return key
+
+
+def web_url(port: int, key: str) -> str:
+    return f"http://{socket.gethostname()}:{port}/" + (f"?key={key}" if key else "")
+
+
+def list_color_models(models_dir: str) -> list[str]:
+    if not os.path.isdir(models_dir):
+        return []
+    return sorted(f for f in os.listdir(models_dir) if f.endswith((".onnx", ".mnn")) and not any(k in f.lower() for k in ("fastsam", "edgesam")))
+
+
 def save_tune_to_conf(tune_snap: dict, conf_path: str) -> None:
-    os.makedirs(os.path.dirname(conf_path), exist_ok=True)
+    folder = os.path.dirname(conf_path)
+    os.makedirs(folder, exist_ok=True)
     mapping = {
         "FT_VIVID": f"{tune_snap['vivid']:.2f}",
         "FT_BALANCE": f"{tune_snap['balance']:.2f}",
@@ -203,9 +270,12 @@ def save_tune_to_conf(tune_snap: dict, conf_path: str) -> None:
         "FT_MODEL_CONTRAST": "1" if tune_snap["model_contrast"] else "0",
         "FT_DEGRAIN": "1" if tune_snap["degrain"] else "0",
         "FT_SHARP": "1" if tune_snap["sharp"] else "0",
-        "FT_MODEL": str(tune_snap["model"]),
+        "FT_MODEL": shlex.quote(str(tune_snap["model"])),  # the launcher reads this file as a shell script
     }
-    lines = open(conf_path, "r", encoding="utf-8").read().splitlines() if os.path.exists(conf_path) else []
+    lines = []
+    if os.path.exists(conf_path):
+        with open(conf_path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
     out, seen = [], set()
     for ln in lines:
         s = ln.strip()
@@ -219,11 +289,19 @@ def save_tune_to_conf(tune_snap: dict, conf_path: str) -> None:
     for k, v in mapping.items():
         if k not in seen:
             out.append(f"{k}={v}")
-    with open(conf_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(out) + "\n")
+    # Write beside it and swap, so that a crash cannot leave half a settings file.
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".frametint.conf.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(out) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.realpath(conf_path))
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
-def make_http_server(pipeline, port: int) -> ThreadingHTTPServer:
+def make_http_server(pipeline, port: int, key: str = "", bind: str = "0.0.0.0") -> ThreadingHTTPServer:
     models_dir = os.path.join(pipeline.cfg.root, "models")
     conf_path = os.path.expanduser("~/.config/frametint/frametint.conf")
 
@@ -231,66 +309,117 @@ def make_http_server(pipeline, port: int) -> ThreadingHTTPServer:
         def log_message(self, *args):
             pass
 
-        def _send_json(self, obj, status: int = 200) -> None:
-            body = json.dumps(obj).encode("utf-8")
+        def _send(self, body: bytes, ctype: str, status: int = 200, extra: dict[str, str] | None = None) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
-        def do_GET(self) -> None:
-            if self.path == "/":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html")
-                self.send_header("Content-Length", str(len(PAGE)))
-                self.end_headers()
-                self.wfile.write(PAGE)
-            elif self.path == "/models":
-                files = []
-                if os.path.isdir(models_dir):
-                    files = sorted(
-                        f for f in os.listdir(models_dir) if f.endswith((".onnx", ".mnn")) and "fastsam" not in f.lower()
-                    )
-                self._send_json(files)
-            elif self.path == "/tune":
-                self._send_json(pipeline.tune.snapshot())
-            elif self.path.startswith("/set"):
-                if not is_private_client(self.client_address[0]):
-                    self._send_json({"error": "forbidden"}, status=403)
-                    return
-                params = parse_qs(urlparse(self.path).query)
-                self._send_json(pipeline.tune.apply_query(params, models_dir))
-            elif self.path == "/save":
-                if not is_private_client(self.client_address[0]):
-                    self._send_json({"error": "forbidden"}, status=403)
-                    return
+        def _send_json(self, obj, status: int = 200) -> None:
+            self._send(json.dumps(obj).encode("utf-8"), "application/json", status)
+
+        def _refusal(self) -> str | None:
+            """Why this request must not be answered, or None."""
+            if not is_private_client(self.client_address[0]):
+                return "only for devices on your own network"
+            host = self.headers.get("Host")
+            if not is_local_host_header(host):
+                return "unexpected host name"
+            # Another website in the same browser must neither change settings nor embed the camera picture.
+            origin = self.headers.get("Origin")
+            if origin is not None and urlparse(origin).netloc != host:
+                return "request from another website"
+            following_link = self.headers.get("Sec-Fetch-Mode") == "navigate" and urlparse(self.path).path == "/"
+            if self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site") and not following_link:
+                return "request from another website"
+            return None
+
+        def _has_key(self) -> bool:
+            if not key or ipaddress.ip_address(self.client_address[0]).is_loopback:
+                return True
+            cookie = SimpleCookie()
+            try:
+                cookie.load(self.headers.get("Cookie", ""))
+            except Exception:
+                pass
+            given = [cookie["ftkey"].value] if "ftkey" in cookie else []
+            given += parse_qs(urlparse(self.path).query).get("key", [])
+            return any(hmac.compare_digest(g.encode(), key.encode()) for g in given)
+
+        def _handle(self, params: dict[str, list[str]] | None) -> None:
+            """params: the form of a POST, None for a GET."""
+            why = self._refusal()
+            if why:
+                self._send_json({"error": why}, 403)
+                return
+            url = urlparse(self.path)
+            query = parse_qs(url.query)
+            if not self._has_key():
+                if url.path == "/":
+                    self._send(LOCKED, "text/html", 401)
+                else:
+                    self._send_json({"error": "key needed"}, 401)
+                return
+            if url.path == "/":
+                extra = {}
+                if key and query.get("key"):
+                    extra["Set-Cookie"] = f"ftkey={key}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict"
+                self._send(PAGE, "text/html", 200, extra)
+            elif url.path == "/models":
+                self._send_json(list_color_models(models_dir))
+            elif url.path == "/tune":
+                self._send_json(pipeline.tune.snapshot() | {"available": pipeline.available()})
+            elif url.path == "/set":
+                try:
+                    self._send_json(pipeline.tune.apply_query(query if params is None else params, models_dir))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+            elif url.path == "/save":
                 try:
                     save_tune_to_conf(pipeline.tune.snapshot(), conf_path)
                     self._send_json({"ok": True})
                 except Exception as exc:
-                    self._send_json({"ok": False, "error": str(exc)}, status=500)
-            elif self.path == "/stats":
+                    self._send_json({"ok": False, "error": str(exc)}, 500)
+            elif url.path == "/stats":
                 self._send_json(pipeline.stats_dict())
-            elif self.path == "/stream":
-                self.send_response(200)
-                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=ft")
-                self.end_headers()
-                last_n = 0
-                pipeline.add_viewer(1)
-                try:
-                    while not pipeline.procs.stop_event.is_set():
-                        jpg, last_n = pipeline.wait_jpeg(last_n, timeout=5.0)
-                        if jpg is None:
-                            continue
-                        header = b"--ft\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(jpg)).encode() + b"\r\n\r\n"
-                        self.wfile.write(header + jpg + b"\r\n")
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    pass
-                finally:
-                    pipeline.add_viewer(-1)
+            elif url.path == "/stream":
+                self._stream()
             else:
-                self.send_response(404)
-                self.end_headers()
+                self._send_json({"error": "not found"}, 404)
 
-    return ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        def _stream(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=ft")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            last_n = 0
+            pipeline.add_viewer(1)
+            try:
+                while not pipeline.procs.stop_event.is_set():
+                    jpg, last_n = pipeline.wait_jpeg(last_n, timeout=5.0)
+                    if jpg is None:
+                        continue
+                    header = b"--ft\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(jpg)).encode() + b"\r\n\r\n"
+                    self.wfile.write(header + jpg + b"\r\n")
+            except OSError:
+                pass
+            finally:
+                pipeline.add_viewer(-1)
+
+        def do_GET(self) -> None:
+            self._handle(None)
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= n <= 10_000:
+                self._send_json({"error": "too long"}, 413)
+                return
+            self._handle(parse_qs(self.rfile.read(n).decode("utf-8", "replace")))
+
+    return ThreadingHTTPServer((bind, port), Handler)

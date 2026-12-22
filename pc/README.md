@@ -3,14 +3,24 @@
 Frame Tint normally runs entirely on the headset. If a PC with an NVIDIA graphics card is on the same network, it can
 run the **large** DDColor model instead of the headset's small one: more realistic colors, about twice as many color
 answers per second, and a cooler headset. When the PC does not answer, the headset falls back to its own model by
-itself and tries the PC again every 5 seconds.
+itself and looks for the PC again every 5 seconds in the background.
 
 Measured with an RTX 4060 laptop GPU: about 115 ms per picture on the PC (grain removal 39 ms on the GPU, model 70 ms in
 16-bit), 120-130 ms round trip from the headset, about 7.8 color answers per second (headset model alone: about 3.3).
 
-## Setup on the PC
+## Windows: two double-clicks
 
-1. Python with PyTorch (CUDA), OpenCV and NumPy.
+1. `1-start-pc-colors.bat` downloads what it needs into this folder (a few GB, first time only) and starts the helper. Leave its
+   window open while you use Frame Tint.
+2. `2-install-on-frame.bat` copies this Frame Tint to the headset over SSH, installs it, and sets the PC's address there.
+   Needed once, and again after changing Frame Tint.
+
+To remove it all from the PC, delete the folders `tools`, `env`, `DDColor` and `ddcolor-large` in here.
+
+## Setup on the PC by hand
+
+1. Python with PyTorch **and torchvision** (CUDA build, see pytorch.org), OpenCV and NumPy. Do not install DDColor's own
+   `requirements.txt`: it pins old versions that this does not need.
 2. The DDColor code: `git clone https://github.com/piddnad/DDColor`
 3. The large model: `config.json` and `pytorch_model.bin` from https://huggingface.co/piddnad/ddcolor_modelscope (Apache-2.0)
 4. Start it, and leave it running:

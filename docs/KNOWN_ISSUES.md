@@ -9,7 +9,7 @@ single headset.
 behind the color picture.
 
 **Likely cause (from the OpenVR header; the dashboard's own sort order was never checked).** Overlays with the same sort order are drawn back to front by distance from the head.
-With `FT_SCALE=1` the picture is a 4.7 m wide panel 1.5 m away (`DIST` in `live_server.py`), so a window pushed beyond about 1.5 m counts
+With `FT_SCALE=1` the picture is a 4.7 m wide panel 1.5 m away (`dist` in `config.py`), so a window pushed beyond about 1.5 m counts
 as farther and is drawn first, under the picture. Sort order cannot help directly: `SetOverlaySortOrder` takes an
 unsigned number whose default is 0, so the picture cannot be put below an overlay that is also at 0, and the sort order of
 SteamVR's own dashboard is unknown.
@@ -52,23 +52,27 @@ running; the left camera's stream; left/right alignment, still and moving (about
 (0.6 ms; they expose at the same instant, global-shutter-like, and frames arrive 0-2 ms apart in no fixed order); left/right
 pairing; frame arrival jitter in Python (under 1 ms).
 
-**Not yet measured:**
-- evenness of picture delivery and the time SteamVR takes to accept a picture. A report of this (gaps between pictures, hand-over
-  time, head-tracking health, every 4 seconds) was written in an earlier session, but it is **not in this repository**.
-  Adding it to `ftoverlay.cpp` is a good first step;
-- head tracking health flags, and heat throttling (the hottest sensor was 60 C early in a session; long sessions were never measured);
-- which cores unpinned programs land on.
+**Likely causes, both changed but not yet confirmed on a headset:**
+- SteamVR has no call that changes a panel's picture and place together. `ftoverlay` used to move the panel first and then copy,
+  upload and hand over the picture. Whatever SteamVR draws in between is the old picture at the new place: with 28 pictures/s
+  and a 90 Hz display, a gap of 2 ms is hit about five times a second. All slow work now comes first, and the place is
+  changed right after the picture. The status page shows what is left as `swap`.
+- Camera frames and head poses were stamped when Python got to them, which varied by several ms under load (1 ms is 0.2 degrees at
+  200 degrees per second). Both now carry the time they were taken.
 
-**Hints.** Poses are chosen as "nearest of the 100 Hz samples" and not interpolated; a recording suggests the best
-`FT_POSE_LAG` is about 0.01, not the default 0.02. Averages such as pictures per second hide hiccups: repeat each run before
-trusting a comparison.
+If it still stutters: compare `swap` and `p95` between good and bad runs, and see the last idea in
+[DEVELOPMENT.md](DEVELOPMENT.md). Heat throttling and which cores unpinned programs land on were never measured. Averages such as
+pictures per second hide hiccups: repeat each run before trusting a comparison.
 
 ## Other limitations
 
+- DDColor-tiny sometimes answers plain gray for a whole picture. With the contrast boost that used to be on (`FT_MODEL_CONTRAST=1`)
+  that happened for 7-12 of 29 simulated camera pictures, without it for 0-2. Such an answer is now asked again the other way
+  (`colorless` in `/stats` counts them). Not yet checked on real camera pictures.
 - Colors are plausible, not correct; white balance is a single global correction.
-- New or fast-moving things stay grey until the next color answer (about every 250 ms). Memory is by direction, not by position.
+- New or fast-moving things stay grey until the next color answer (about 250 ms; up to 2 s for something smaller than about 1% of the view while the models rest). Memory is by direction, not by position.
 - With one view per eye (`FT_STEREO=1`): depth is exaggerated (the cameras are 106 mm apart), each eye has a black corner (a
   different corner per eye), and the left eye's colors are borrowed from the right eye's, not checked closely on hands.
-- CPU load and heat are high. The final color mixing could move to the graphics chip inside `ftoverlay`.
+- CPU load and heat are high while the models run. They rest when nothing in view needs a color.
 - The camera driver and `XRService`'s log format are undocumented; a SteamOS or SteamVR update can break them.
-- `FT_TINT` (a see-through color wash over the headset's own view) is abandoned: it does not line up. It is still in the code.
+- `FT_TINT` (a see-through color wash over the headset's own view) was abandoned and removed: it does not line up.

@@ -8,6 +8,7 @@ STUB="$(mktemp -d)"; printf '#!/bin/sh\nexit 0\n' > "$STUB/xdg-open"; chmod 755 
 [ -x "$VRPATHREG" ] && PATH="$STUB:$PATH" "$VRPATHREG" removedriver "$ROOT/driver/frametint" >/dev/null 2>&1
 rm -rf "$STUB"
 rm -f "$HOME/.local/bin/frametint-start" "$HOME/.local/bin/frametint-stop" "$HOME/.local/share/applications/frametint.desktop"
+rm -f "$HOME/.config/frametint/web-key"
 rm -rf "$ROOT" "$HOME/.local/state/frametint" "/run/user/$(id -u)/frametint"
 echo "Removed. Your settings file ~/.config/frametint/frametint.conf was kept; delete it by hand if you like."
 echo "The camera driver stays loaded until SteamVR restarts."

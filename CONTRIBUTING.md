@@ -12,8 +12,9 @@ Thanks for looking. The most useful contributions right now:
 
 Ground rules:
 
-- Everything must keep running **on the headset** (no PC offload), and without `sudo`.
+- Everything must keep running **on the headset** alone (the PC helper stays optional), and without `sudo`.
 - Keep changes small and explain what you measured. Say what you tested on and what you did not.
-- Do not commit recordings, calibration files or model weights (`.gitignore` blocks the usual ones): they contain pictures of
+- Run `python3 -m unittest discover -s tests` (with NumPy and OpenCV installed, or most tests are skipped).
+- Do not commit recordings, calibration files or further model weights (`.gitignore` blocks the usual ones): they contain pictures of
   your room, your headset's serial numbers, or have their own licenses.
 - By contributing you agree your contribution is under the project's MIT license.

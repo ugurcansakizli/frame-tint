@@ -1,6 +1,5 @@
 #!/bin/bash
 # Builds the three native programs into build/ (run on the Steam Frame; needs g++ and gcc).
-# If glslc or glslangValidator is available, also compiles compose.comp for Vulkan GPU Lab->RGB composition.
 #   bash scripts/build.sh          build everything
 #   bash scripts/build.sh clean
 set -euo pipefail
@@ -18,33 +17,31 @@ echo "driver_frametint.so (loaded into vrserver: lends tracking camera buffers)"
 echo "ftgrab (camera grabber)"
 "$CC" -O2 -Wall -Isrc/common src/ftgrab/ftgrab.c -o build/ftgrab
 
-SHADER_FLAGS=()
-if command -v glslc >/dev/null 2>&1; then
-  echo "compose.comp -> build/compose_spv.hpp (via glslc)"
-  glslc -O src/overlay/compose.comp -o build/compose.spv
-elif command -v glslangValidator >/dev/null 2>&1; then
-  echo "compose.comp -> build/compose_spv.hpp (via glslangValidator)"
-  glslangValidator -V src/overlay/compose.comp -o build/compose.spv
+# src/overlay/compose_spv.hpp (the compiled shader) is checked in, so no shader compiler is needed on the headset.
+# With one installed it is refreshed from compose.comp. Commit both files together.
+SPV=""
+if command -v glslangValidator >/dev/null 2>&1; then
+  glslangValidator -V src/overlay/compose.comp -o build/compose.spv >/dev/null && SPV=build/compose.spv
+elif command -v glslc >/dev/null 2>&1; then
+  glslc -O src/overlay/compose.comp -o build/compose.spv && SPV=build/compose.spv
 fi
-
-if [ -f build/compose.spv ]; then
-  python3 -c '
+if [ -n "$SPV" ]; then
+  echo "compose.comp -> src/overlay/compose_spv.hpp"
+  python3 - "$SPV" src/overlay/compose_spv.hpp <<'PY'
 import struct, sys
-data = open("build/compose.spv", "rb").read()
+data = open(sys.argv[1], "rb").read()
 words = struct.unpack("<%dI" % (len(data) // 4), data)
-with open("build/compose_spv.hpp", "w") as f:
-    f.write("#pragma once\n#include <cstdint>\nstatic const uint32_t kComposeSpv[] = {\n")
+with open(sys.argv[2], "w") as f:
+    f.write("// Generated from compose.comp by scripts/build.sh. Do not edit.\n#pragma once\n#include <cstdint>\n")
+    f.write("static const uint32_t kComposeSpv[] = {\n")
     for i in range(0, len(words), 8):
-        f.write("  " + ", ".join("0x%08xu" % w for w in words[i:i+8]) + ",\n")
+        f.write("  " + ", ".join("0x%08xu" % w for w in words[i:i + 8]) + ",\n")
     f.write("};\n")
-'
-  SHADER_FLAGS=(-DFT_HAS_VULKAN_COMPOSE -Ibuild)
-else
-  echo "note: neither glslc nor glslangValidator found; ftoverlay will use CPU Lab->RGB + Vulkan upload"
+PY
 fi
 
 echo "ftoverlay (in-headset panel, dashboard panel, controller toggle)"
-"$CXX" -O2 -std=c++17 -Wall -pthread "${SHADER_FLAGS[@]}" \
+"$CXX" -O2 -std=c++17 -Wall -pthread \
   -Isrc/overlay -Ithird_party/openvr -Ithird_party/vulkan -Ithird_party \
   src/overlay/ftoverlay.cpp src/overlay/canvas.cpp -o build/ftoverlay \
   -L"$STEAMVR" -lopenvr_api -l:libvulkan.so.1 -Wl,-rpath,"$STEAMVR"

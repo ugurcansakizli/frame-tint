@@ -8,9 +8,8 @@ bash install.sh                # builds, installs into ~/.local/share/frametint,
 ```
 
 ### Vulkan GPU Compose Shader (`compose.comp`)
-`scripts/build.sh` automatically checks for `glslc` or `glslangValidator`.
-- If found, it compiles `src/overlay/compose.comp` → `build/compose.spv` → `build/compose_spv.hpp` and compiles `ftoverlay` with `-DFT_HAS_VULKAN_COMPOSE`.
-- If neither tool is installed, `ftoverlay` builds cleanly without the compute shader and uses the CPU Lab→RGB + Vulkan staging upload path (`FTS1`).
+The compiled shader is checked in as `src/overlay/compose_spv.hpp`, so building needs no shader compiler. If
+`glslangValidator` or `glslc` is installed, `scripts/build.sh` refreshes that file: commit it together with `compose.comp`.
 
 ### Fast Iteration Loop
 - **Python changes (`src/frametint/`):**
@@ -34,7 +33,7 @@ PYTHONPATH=~/.local/share/frametint/lib ~/.local/share/frametint/venv/bin/python
 
 ## Running Offline Unit Tests (PC or Headset)
 
-No headset, SteamVR, or GPU is required for the core unit tests (config parsing, SLERP pose interpolation, `PoseBuffer`, binary IPC protocols, and model auto-detection):
+No headset, SteamVR, or GPU is required. `test_images.py` (picture, memory, timing, process, and pipeline code) needs NumPy and OpenCV and is skipped without them; the rest uses only the standard library:
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -46,8 +45,8 @@ You can also run the full Python pipeline off-headset with recorded frames via `
 
 ## Diagnostics & Profiling
 
-- **Web status page (`http://<headset-ip>:8000` or `/stats`):** Reports camera FPS, color answer FPS/ms, memory fill %, FastSAM count/ms, per-stage composer timings (`straighten`, `follow`, `memory`, `edges`, `vivid`, `steady`, `upsize`, `picture`, `panel`, `left eye`), head-pose FPS/age, and `ftoverlay` delivery diagnostics (`p95_gap_ms`, `max_gap_ms`, `submit_ms`, `bad_poses`).
-- **Live tuning (headset localhost only):**
+- **Web status page (or `curl 127.0.0.1:8000/stats` on the headset):** Reports camera FPS, color answer FPS/ms, memory fill %, FastSAM count/ms, per-stage composer timings (`straighten`, `follow`, `memory`, `edges`, `steady`, `picture`, `panel`, `left wait`, `left eye`), head-pose FPS/age, and `ftoverlay` delivery diagnostics (`p95_gap_ms`, `max_gap_ms`, `submit_ms`, `swap_ms`, `bad_poses`).
+- **Live tuning (on the headset; other devices need the key):**
   ```bash
   curl "http://127.0.0.1:8000/set?vivid=1.6&steady=0.25&balance=0.5&fovea=1"
   ```
@@ -59,7 +58,10 @@ You can also run the full Python pipeline off-headset with recorded frames via `
 - Tracking cameras: ~30 usable long-exposure fps (left/right exposed within ~0.6 ms).
 - DDColor-Tiny INT8 (256×256, 4 fast cores): ~200–240 ms (~3.5–4 answers/s).
 - FastSAM-s: ~340 ms (1 fast core) / ~550 ms (2 slow cores).
-- Display pipeline (CPU compose): ~24–28 fps at 640–960 wide; GPU compose (`FTL1`) eliminates CPU Lab→RGB, upscaling, and SBS copy overhead.
+- Display pipeline (CPU compose): ~24–28 fps at 640–960 wide.
+
+Not measured on a headset yet: snapping once per answer, `FTR1`, and the resting models. On a 2-core PC with a fake camera and
+panel they cut display work per picture from 27 to 12 ms in stereo, and color answers in a still room from 4.3 to about 1 per second.
 
 ---
 
@@ -75,5 +77,5 @@ You can also run the full Python pipeline off-headset with recorded frames via `
 ## Next Ideas
 
 1. **Position-aware color memory:** Current 360° map is direction-only (parallax causes drift when walking). A coarse depth or multi-view voxel/surfel cache would improve stability while moving around a room.
-2. **Gaze-prompted EdgeSAM:** Combine `FT_FOVEA=1` gaze coordinates with EdgeSAM (Apache-2.0, pure CNN) to segment the exact object you're looking at in <50 ms.
-3. **Async double-buffered Vulkan fences in `ftoverlay`:** Replace per-frame `vkWaitForFences` with per-slot fences so frame N+1 can prepare while frame N's transfer/compute finishes.
+2. **Gaze-prompted EdgeSAM:** Combine `FT_FOVEA=1` gaze coordinates with EdgeSAM (pure CNN; non-commercial license) to segment the exact object you're looking at in <50 ms.
+3. **Two panels taking turns:** if `swap_ms` turns out to matter, prepare the next picture and place on a hidden second overlay, then switch which one is visible.
