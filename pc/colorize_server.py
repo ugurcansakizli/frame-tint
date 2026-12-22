@@ -33,19 +33,20 @@ ALLOW = [ipaddress.ip_network(n.strip()) for n in args.allow.split(',') if n.str
 _cl = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8)); gpu = threading.Lock()
 stats = {'n': 0, 'ms': 0.0, 'started': time.time()}
 
-def camera_fix(g):
+def camera_fix(g, contrast=True):
     """the tracking camera's picture made photo-like: grain removed (on the GPU), black blacks, local contrast"""
     g = nlmeans(torch.from_numpy(g).to(dev)).clamp(0, 255).byte().cpu().numpy()
+    if not contrast: return g
     v = g[g > 4]
     if v.size > 100:
         lo, hi = np.percentile(v, (1, 99.5)); g = np.clip((g.astype(np.float32) - lo) / max(hi - lo, 20) * 255, 0, 255).astype(np.uint8)
     return _cl.apply(g)
 
 @torch.no_grad()
-def colorize(gray):
+def colorize(gray, contrast=True):
     g = cv2.resize(gray, (args.size, args.size), interpolation=cv2.INTER_AREA)
     with gpu:
-        g = camera_fix(g)
+        g = camera_fix(g, contrast)
         x = torch.from_numpy(g).to(dev).float().div(255)[None, None].repeat(1, 3, 1, 1)
         with torch.autocast('cuda', dtype=torch.float16, enabled=half):
             ab = model(x).float()
@@ -72,7 +73,7 @@ class H(BaseHTTPRequestHandler):
         gray = cv2.imdecode(np.frombuffer(self.rfile.read(n), np.uint8), cv2.IMREAD_GRAYSCALE)
         if gray is None:
             self.send_response(400); self.send_header('Content-Length', '0'); self.end_headers(); return
-        ab = colorize(gray); ms = (time.perf_counter() - t) * 1000
+        ab = colorize(gray, self.headers.get('X-Contrast', '1') != '0'); ms = (time.perf_counter() - t) * 1000
         body = struct.pack('<4sHf', b'FTC1', args.out, ms) + ab.tobytes()
         stats['n'] += 1; stats['ms'] = ms if stats['n'] == 1 else stats['ms'] * 0.95 + ms * 0.05
         self.send_response(200); self.send_header('Content-Type', 'application/octet-stream'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)

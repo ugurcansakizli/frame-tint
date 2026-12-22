@@ -1,20 +1,23 @@
-"""Main Frame Tint v2 pipeline orchestrating cameras, models, memory, composition, and overlay."""
+"""Main Frame Tint v2 pipeline orchestrating cameras, models, memory, composition, and overlay.
+
+One thread per job, and no job may take the others down: every loop survives an error in one frame, reports it on the
+status page, and carries on.
+"""
 
 from __future__ import annotations
 
-import collections
 import os
-import shutil
 import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Callable, Iterator
 
 from .color_ops import (
     Regions,
     SteadyFilter,
-    apply_levels_lut,
+    ToneCurves,
     apply_vivid,
     guided_filter,
     guided_upsample,
@@ -24,27 +27,15 @@ from .color_ops import (
     stretch_contrast,
 )
 from .config import Config, TuneState
-from .geometry import (
-    PoseBuffer,
-    focal_length,
-    load_calibration,
-    make_left_maps,
-    make_right_maps,
-    rotation_homography,
-)
-from .ipc import (
-    CAP_GPU_COMPOSE,
-    OVERLAY_REC_SIZE,
-    ProcessManager,
-    pack_ftl1,
-    pack_fts1,
-    pack_ftv2,
-    parse_overlay_record,
-    unpack_ftg1_header,
-)
-from .memory import ColorFollower, ColorMemory, FoveaPlanner, ThingTracker
-from .models import FastSAMSegmenter, MnnColorizer, MnnFastSAMSegmenter, OnnxColorizer, RemoteColorizer
-from .web import make_http_server, save_tune_to_conf
+from .geometry import FrameClock, PoseBuffer, SmallView, focal_length, load_calibration, make_left_maps, make_right_maps
+from .ipc import OverlayRecord, ProcessManager, pack_ftl1, pack_ftr1, pack_fts1, pack_ftv2, pad4, raw_eye_bytes, unpack_ftg1_header
+from .memory import ColorFollower, ColorMemory, FoveaPlanner, NoveltyGate, ThingTracker
+from .models import EdgeSamSegmenter, FastSAMSegmenter, MnnColorizer, MnnFastSAMSegmenter, OnnxColorizer, RemoteColorizer
+from .overlay_link import OverlayLink
+from .stereo import LeftEyeWorker, LeftFrames, LeftJob
+from .web import list_color_models, load_web_key, make_http_server, save_tune_to_conf, web_url
+
+CONF_DIR = os.path.expanduser("~/.config/frametint")
 
 
 def _pin_cores(cores: set[int] | tuple[int, ...], all_cores: set[int], label: str) -> set[int]:
@@ -60,86 +51,23 @@ def _pin_cores(cores: set[int] | tuple[int, ...], all_cores: set[int], label: st
         return all_cores
 
 
-class LeftEyeWorker:
-    """Rectifies the left camera and warps the right eye's previous colors onto it on its own core."""
+@dataclass(frozen=True)
+class Frame:
+    """One picture of the right camera."""
 
-    def __init__(self, left_maps, ow: int, oh: int, cores: tuple[int, ...], all_cores: set[int]) -> None:
-        import cv2
-
-        self._maps = left_maps
-        self._ow, self._oh = ow, oh
-        self._cores = cores
-        self._all_cores = all_cores
-        self._cv = threading.Condition()
-        self._job = None
-        self.done = threading.Event()
-        self.result_bgr = None
-        self.result_gray = None
-        self.result_ab = None
-        self._dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
-        self._grid = None
-
-    def ask(self, raw_l, stereo_src, need_bgr: bool, degrain: bool, contrast: float, levels_snap: dict[str, float | None]) -> None:
-        self.done.clear()
-        with self._cv:
-            self._job = (raw_l, stereo_src, need_bgr, degrain, contrast, levels_snap)
-            self._cv.notify()
-
-    def run(self, stop_event: threading.Event, tick_fn) -> None:
-        _pin_cores(self._cores, self._all_cores, "left eye")
-        while not stop_event.is_set():
-            with self._cv:
-                self._cv.wait_for(lambda: self._job is not None or stop_event.is_set(), timeout=0.5)
-                if stop_event.is_set() or self._job is None:
-                    continue
-                raw_l, src, need_bgr, degrain, contrast, levels_snap = self._job
-                self._job = None
-            try:
-                t0 = time.perf_counter()
-                self._process(raw_l, src, need_bgr, degrain, contrast, levels_snap)
-                tick_fn("left eye", t0)
-            except Exception as exc:
-                print(f"left eye problem: {type(exc).__name__}: {exc}", flush=True)
-                self.result_bgr = None
-                self.result_gray = None
-                self.result_ab = None
-            self.done.set()
-
-    def _process(self, raw_l, src, need_bgr: bool, degrain: bool, contrast: float, levels_snap: dict[str, float | None]) -> None:
-        import cv2
-        import numpy as np
-
-        lo = cv2.remap(raw_l, self._maps[0], self._maps[1], cv2.INTER_LINEAR)
-        lo_flow = lo
-        if degrain:
-            lo = cv2.medianBlur(lo, 3)
-        if contrast > 0.0:
-            lo = apply_levels_lut(lo, contrast, levels_snap.get("lo"), levels_snap.get("hi"))
-        self.result_gray = lo
-        if src is None:
-            self.result_ab = None
-            self.result_bgr = cv2.cvtColor(lo, cv2.COLOR_GRAY2BGR) if need_bgr else None
-            return
-        ab, gs = src
-        fh, fw = gs.shape
-        if self._grid is None or self._grid[0].shape != gs.shape:
-            self._grid = np.meshgrid(np.arange(fw, dtype=np.float32), np.arange(fh, dtype=np.float32))
-        ls = cv2.resize(lo_flow, (fw, fh), interpolation=cv2.INTER_AREA)
-        fl = self._dis.calc(ls, gs, None)
-        ab_w = cv2.remap(ab, self._grid[0] + fl[..., 0], self._grid[1] + fl[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        ab_w = guided_filter(ab_w, ls, 3, 0.002)
-        self.result_ab = ab_w
-        if need_bgr:
-            ab_full = cv2.resize(ab_w, (self._ow, self._oh), interpolation=cv2.INTER_LINEAR).transpose(2, 0, 1)
-            self.result_bgr = lab_to_bgr(lo, ab_full)
-        else:
-            self.result_bgr = None
+    seq: int
+    raw: Any
+    ts: float  # camera clock
+    when: float  # moment on our clock to look up the head pose for
+    arrived: float
 
 
 class FrameTintPipeline:
     """Coordinates camera readers, colorization, spatial memory, segmentation, and display."""
 
-    TH = (10.0, 28.0)
+    TH = (10.0, 28.0)  # brightness difference at which a remembered color starts / stops being believed
+    COLORLESS = 1.0  # mean |a|, |b| below which an answer counts as "no color at all"
+    MISFIT = 30.0  # follower mismatch from which a pixel counts as "not colored yet"
 
     def __init__(self, cfg: Config, here: str = __file__) -> None:
         import cv2
@@ -149,6 +77,7 @@ class FrameTintPipeline:
         self.here = os.path.dirname(os.path.abspath(here))
         self.tune = TuneState.from_config(cfg)
         self.procs = ProcessManager()
+        self.models_dir = os.path.join(cfg.root, "models")
         cv2.setNumThreads(cfg.cv_threads)
 
         try:
@@ -156,66 +85,64 @@ class FrameTintPipeline:
         except Exception:
             self.all_cores = set(range(os.cpu_count() or 8))
 
-        self.cal = load_calibration([os.path.join(self.here, "device_config.json")])
-        self.model_maps = make_right_maps(self.cal, cfg.camera_index, cfg.model_width, cfg.model_height, cfg.view_deg)
-        self.view_maps = make_right_maps(self.cal, cfg.camera_index, cfg.work_width, cfg.work_height, cfg.view_deg)
-        self.out_maps = (
-            self.view_maps
-            if cfg.out_width == cfg.work_width
-            else make_right_maps(self.cal, cfg.camera_index, cfg.out_width, cfg.out_height, cfg.view_deg)
-        )
+        cal = load_calibration([os.path.join(self.here, "device_config.json")])
+        ci, deg = cfg.camera_index, cfg.view_deg
+        ow, oh, w, h = cfg.out_width, cfg.out_height, cfg.work_width, cfg.work_height
+        self.model_maps = make_right_maps(cal, ci, cfg.model_width, cfg.model_height, deg)
+        self.out_maps = make_right_maps(cal, ci, ow, oh, deg)
+        self.small_view = SmallView(make_right_maps(cal, ci, w, h, deg, halved=True))
+        grid = (ow // 8 + 1, oh // 8 + 1)
+        self._grids = [make_right_maps(cal, ci, ow, oh, deg, grid=grid)]
 
-        self.stereo = cfg.stereo
-        self.left_maps = None
+        self.stereo = cfg.stereo and OverlayLink.available(cfg.overlay_cmd)
+        self.left_worker: LeftEyeWorker | None = None
+        self.left_frames = LeftFrames()
         if self.stereo:
             try:
-                self.left_maps = make_left_maps(self.cal, cfg.camera_index, cfg.out_width, cfg.out_height, cfg.view_deg)
+                self.left_worker = LeftEyeWorker(cal, cfg)
+                self._grids.append(make_left_maps(cal, ci, ow, oh, deg, grid=grid))
             except Exception as exc:
                 print(f"stereo off: could not set up left camera ({type(exc).__name__}: {exc})", flush=True)
                 self.stereo = False
 
-        # Shared memory (3 slots) for both mono and stereo — avoids multi-MB pipe copies!
+        # Shared memory for both mono and stereo: avoids multi-MB pipe copies
         self.shm = None
-        shm_w = 2 * cfg.out_width if self.stereo else cfg.out_width
+        self._panel_w = 2 * ow if self.stereo else ow
         if cfg.use_overlay:
             try:
-                self.shm = np.memmap(cfg.shm_path, dtype=np.uint8, mode="w+", shape=(3, cfg.out_height, shm_w, 4))
+                self.shm = np.memmap(cfg.shm_path, dtype=np.uint8, mode="w+", shape=(OverlayLink.SLOTS, oh, self._panel_w, 4))
                 self.shm[..., 3] = 255
             except Exception as exc:
                 print(f"no shared memory ({type(exc).__name__}: {exc}); using pipe", flush=True)
-                self.shm = None
 
-        self.eye_shift = (
-            int(round((cfg.ipd / 2.0) / (2.0 * cfg.dist * np.tan(np.radians(cfg.view_deg / 2.0)) * cfg.scale) * cfg.out_width))
-            if self.stereo
-            else 0
-        )
+        half_width = cfg.dist * np.tan(np.radians(deg / 2.0)) * cfg.scale
+        self.eye_shift = int(round(cfg.ipd / 2.0 / (2.0 * half_width) * ow)) if self.stereo else 0
 
-        self.vf = focal_length(cfg.work_width, cfg.view_deg)
-        self.memory = ColorMemory(cfg.work_width, cfg.work_height, self.vf) if cfg.memory_enabled else None
-        self.follower = ColorFollower(cfg.work_width, cfg.work_height, self.vf)
-        self.fovea = FoveaPlanner(cfg.model_width, cfg.model_height, cfg.work_width, cfg.work_height, cfg.view_deg, cfg.fovea_deg)
+        vf = focal_length(w, deg)
+        self.memory = ColorMemory(w, h, vf) if cfg.memory_enabled else None
+        self.follower = ColorFollower(w, h, vf)
+        self.fovea = FoveaPlanner(cfg.model_width, cfg.model_height, w, h, deg, cfg.fovea_deg)
         self.steady_filter = SteadyFilter()
-        self.regions = Regions(self.follower.w, self.follower.h)
+        self.regions = Regions(w, h)
+        self.tone = ToneCurves()
         self.things: ThingTracker | None = None
         self.remote = RemoteColorizer(cfg.remote_addr) if cfg.remote_addr else None
+        self.gate = NoveltyGate(cfg.adaptive, cfg.idle_every)
+        self.things_gate = NoveltyGate(cfg.adaptive, cfg.idle_every, settle=2)
 
+        self.clock = FrameClock()
         self.poses = PoseBuffer(maxlen=256, max_age=0.25)
-        self._left_q: collections.deque = collections.deque(maxlen=8)
-        self._left_lock = threading.Lock()
-        self._stereo_src = None
+        self._stereo_src = None  # previous picture's colors and small gray, for the left eye
         self._levels: dict[str, float | None] = {"lo": None, "hi": None}
+        self._cast = None  # (a, b) of a typical surface: what white balance removes
+        self._gaze = None
 
-        # Synchronized pipeline state & metrics
-        self._lock = threading.Lock()
+        self._frame: Frame | None = None
+        self._frame_cv = threading.Condition()
+        self._paused = False
+        self._problems: dict[str, str] = {}
+        self._said: dict[str, float] = {}
         self._state: dict[str, Any] = {
-            "paused": False,
-            "raw": None,
-            "pose": None,
-            "mem": False,
-            "seq": 0,
-            "frames": 0,
-            "ab": None,
             "answers": 0,
             "model_ms": 0.0,
             "model_name": cfg.model,
@@ -226,729 +153,751 @@ class FrameTintPipeline:
             "pose_fps": 0.0,
             "gaze_fps": 0.0,
             "pose_age": 0.0,
-            "problem": "",
-            "last": 0.0,
+            "dropped": 0,
+            "colorless": 0,
             "shown": 0,
             "things": -1,
             "things_ms": 0.0,
-            "ts": 0.0,
-            "mispairs": 0,
-            "pair_ms": 0.0,
-            "gaze": None,
-            "gpu_compose": False,
             "delivery": None,
+            "path": "",
         }
         self._times: dict[str, float] = {}
         self._ctimes: dict[str, float] = {}
 
-        # Ack tracking & browser MJPEG stream
-        self._ack_cv = threading.Condition()
-        self._ack_n = 0
+        # Browser MJPEG stream
+        self._viewers = 0
+        self._viewers_lock = threading.Lock()
+        self._preview_cv = threading.Condition()
+        self._preview_job = None
         self._jpeg_cv = threading.Condition()
         self._jpeg: bytes | None = None
         self._jpeg_n = 0
-        self._viewers = 0
 
-        # Async memory writer
-        self._mem_cv = threading.Condition()
-        self._mem_job = None
+        self.web_key = load_web_key(cfg.web_key, os.path.join(CONF_DIR, "web-key"))
+        self._exit: Callable[[int], Any] = os._exit
+        self.link = self._make_link()
+
+    # --- Bookkeeping ---
 
     def _tick(self, name: str, t0: float) -> float:
-        ms = (time.perf_counter() - t0) * 1000.0
+        now = time.perf_counter()
+        ms = (now - t0) * 1000.0
         self._times[name] = ms if name not in self._times else self._times[name] * 0.9 + ms * 0.1
-        return time.perf_counter()
+        return now
 
     def _ctick(self, name: str, t0: float) -> float:
-        ms = (time.perf_counter() - t0) * 1000.0
+        now = time.perf_counter()
+        ms = (now - t0) * 1000.0
         self._ctimes[name] = ms if name not in self._ctimes else self._ctimes[name] * 0.8 + ms * 0.2
-        return time.perf_counter()
+        return now
+
+    def _trouble(self, where: str, exc: Exception | str) -> None:
+        """Put a problem on the status page, and in the log at most every 5 s."""
+        text = exc if isinstance(exc, str) else f"{type(exc).__name__}: {exc}"
+        self._problems[where] = text
+        now = time.monotonic()
+        if now - self._said.get(where, -99.0) > 5.0:
+            self._said[where] = now
+            print(f"PROBLEM ({where}): {text}", flush=True)
+
+    def _fine(self, where: str) -> None:
+        self._problems.pop(where, None)
+
+    def available(self) -> dict[str, bool]:
+        return {"remote": self.remote is not None, "fovea": self.cfg.fovea_enabled}
 
     def add_viewer(self, delta: int) -> None:
-        with self._lock:
+        with self._viewers_lock:
             self._viewers = max(0, self._viewers + delta)
 
     def wait_jpeg(self, last_n: int, timeout: float = 5.0) -> tuple[bytes | None, int]:
         with self._jpeg_cv:
-            self._jpeg_cv.wait_for(lambda: self._jpeg_n != last_n or self.procs.stop_event.is_set(), timeout=timeout)
-            return self._jpeg, self._jpeg_n
+            fresh = self._jpeg_cv.wait_for(lambda: self._jpeg_n != last_n or self.procs.stop_event.is_set(), timeout=timeout)
+            return (self._jpeg if fresh else None), self._jpeg_n
 
-    # --- Thread 1: Camera Readers ---
+    def _wait_frame(self, last_seq: int, timeout: float = 0.1) -> Frame | None:
+        """The newest camera frame if it is newer than last_seq."""
+        with self._frame_cv:
+            self._frame_cv.wait_for(lambda: self._frame is not None and self._frame.seq != last_seq, timeout=timeout)
+            f = self._frame
+        return f if f is not None and f.seq != last_seq else None
+
+    def shutdown(self, why: str) -> None:
+        print(f"{why}: shutting down Frame Tint", flush=True)
+        self.procs.terminate_all()
+        self._exit(0)
+
+    # --- Camera readers ---
+
+    def _camera_frames(self, cmd: tuple[str, ...], label: str) -> Iterator[tuple[float, Any]]:
+        """(timestamp, picture) from a grabber for as long as we run; a grabber that stops is started again."""
+        import numpy as np
+
+        stop = self.procs.stop_event
+        piped = self.cfg.stdin_mode and label == "camera"
+        while not stop.is_set():
+            why = "frame grabber stopped"
+            try:
+                if piped:
+                    src = sys.stdin.buffer
+                else:
+                    proc = subprocess.Popen(list(cmd), stdout=subprocess.PIPE, cwd=self.here)
+                    self.procs.register(proc, pausable=True)
+                    src = proc.stdout
+                    try:
+                        import fcntl
+
+                        fcntl.fcntl(src.fileno(), fcntl.F_SETPIPE_SZ, 1 << 20)  # a picture in 1-2 reads, not 17
+                    except (OSError, AttributeError):
+                        pass
+                while not stop.is_set():
+                    head = unpack_ftg1_header(src.read(24))
+                    if head is None:
+                        break
+                    w, h, _seq, ts = head
+                    buf = src.read(w * h)
+                    if len(buf) < w * h:
+                        break
+                    self._fine(label)
+                    yield ts, np.frombuffer(buf, np.uint8).reshape(h, w)
+                if not piped:
+                    proc.kill()
+                    proc.wait()
+                    src.close()
+            except OSError as exc:
+                why = f"could not start frame grabber: {exc}"
+            if stop.is_set():
+                return
+            self._trouble(label, why if piped else f"{why}; trying again")
+            if piped:
+                return
+            stop.wait(2.0)
 
     def _reader_loop(self) -> None:
-        import numpy as np
-
-        if self.cfg.stdin_mode:
-            src = sys.stdin.buffer
-        else:
-            try:
-                proc = subprocess.Popen(list(self.cfg.grab_cmd), stdout=subprocess.PIPE, cwd=self.here)
-                self.procs.register(proc)
-                src = proc.stdout
-            except Exception as exc:
-                self._state["problem"] = f"could not start frame grabber: {exc}"
-                return
-
-        t0, n0 = time.time(), 0
-        while not self.procs.stop_event.is_set():
-            hd = src.read(24)
-            parsed = unpack_ftg1_header(hd)
-            if parsed is None:
-                self._state["problem"] = "frame grabber stopped or sent unexpected data"
-                return
-            w, h, _seq, ts = parsed
-            buf = src.read(w * h)
-            if len(buf) < w * h:
-                self._state["problem"] = "frame grabber stopped mid-frame"
-                return
-            now = time.time()
-            target_t = now - self.cfg.pose_lag
-            pose = self.poses.sample_at(target_t)
-            pose_age_ms = (target_t - pose[0]) * 1000.0 if pose is not None else 250.0
-            frame = np.frombuffer(buf, np.uint8).reshape(h, w)
-            with self._lock:
-                self._state["raw"] = frame
-                self._state["ts"] = ts
-                self._state["pose"] = pose
-                self._state["pose_age"] = self._state["pose_age"] * 0.9 + 0.1 * pose_age_ms
-                self._state["frames"] += 1
-                self._state["seq"] = self._state["frames"]
-                self._state["last"] = now
-            n0 += 1
+        t0, n = time.monotonic(), 0
+        seq = 0
+        for ts, raw in self._camera_frames(self.cfg.grab_cmd, "camera"):
+            now = time.monotonic()
+            usual = self.clock.arrival(ts, now)
+            if usual is None:
+                self._state["dropped"] += 1
+                continue
+            seq += 1
+            with self._frame_cv:
+                self._frame = Frame(seq, raw, ts, usual - self.cfg.pose_lag, now)
+                self._frame_cv.notify_all()
+            n += 1
             if now - t0 >= 2.0:
-                self._state["cam_fps"] = n0 / (now - t0)
-                t0, n0 = now, 0
+                self._state["cam_fps"] = n / (now - t0)
+                t0, n = now, 0
 
     def _reader_left_loop(self) -> None:
+        for ts, raw in self._camera_frames(self.cfg.grab_left_cmd, "left camera"):
+            self.left_frames.push(ts, raw)
+
+    # --- Panel ---
+
+    def _make_link(self) -> OverlayLink:
         import numpy as np
 
-        while not self.procs.stop_event.is_set():
+        cfg = self.cfg
+        width = 2.0 * cfg.dist * np.tan(np.radians(cfg.view_deg / 2.0)) * cfg.scale
+        cmd = (
+            list(cfg.overlay_cmd)
+            + [f"{width:.3f}", f"{cfg.dist:.3f}", f"{cfg.alpha:.3f}", "poses", "stamped"]
+            + (["sbs"] if self.stereo else [])
+            + (["gaze"] if cfg.fovea_enabled else [])
+        )
+        env = dict(os.environ, FT_TEXEL=cfg.texel_aspect, FT_WEB_URL=web_url(cfg.port, self.web_key))
+        if self.shm is not None:
+            env["FT_SHM"] = cfg.shm_path
+        rest = (self.all_cores - set(cfg.model_cores) - set(cfg.display_cores)) or self.all_cores
+        self._rate_acks = _Rate()
+        self._rate_poses = _Rate()
+        self._rate_gaze = _Rate()
+        return OverlayLink(cmd, env, self.here, self.procs, self._on_overlay_record, self.shutdown, rest)
+
+    def _on_overlay_record(self, rec: OverlayRecord) -> None:
+        import numpy as np
+
+        now = time.monotonic()
+        if rec.kind == "pose":
+            m = np.array(rec.pose, dtype=np.float64).reshape(3, 4)
+            self.poses.push(now if rec.pose_time is None else rec.pose_time, m[:, :3], m[:, 3])
+            self._state["pose_fps"] = self._rate_poses.count(now)
+        elif rec.kind == "ack":
+            self._state["panel_fps"] = self._rate_acks.count(now)
+        elif rec.kind == "gaze":
+            self._gaze = (now, *rec.gaze)
+            if rec.gaze[0]:
+                self._state["gaze_fps"] = self._rate_gaze.count(now)
+        elif rec.kind == "quit":
+            self.shutdown("Quit pressed in dashboard")
+        elif rec.kind == "toggle":
+            self.set_paused(not rec.on)
+        elif rec.kind == "caps":
+            self.set_paused(False)  # a new panel starts switched on
+            print(f"overlay capabilities: gpu_compose={'ON' if rec.caps & 1 else 'OFF'}", flush=True)
+        elif rec.kind == "diag":
+            self._state["delivery"] = rec.diag
+        elif rec.kind == "tune" and rec.tune is not None:
             try:
-                proc = subprocess.Popen(list(self.cfg.grab_left_cmd), stdout=subprocess.PIPE, cwd=self.here)
-                self.procs.register(proc)
-                src = proc.stdout
-            except Exception as exc:
-                print(f"left camera: could not start grabber ({exc}); mirroring right eye", flush=True)
-                return
-            while not self.procs.stop_event.is_set():
-                hd = src.read(24)
-                parsed = unpack_ftg1_header(hd)
-                if parsed is None:
-                    break
-                w, h, _seq, ts = parsed
-                buf = src.read(w * h)
-                if len(buf) < w * h:
-                    break
-                frame = np.frombuffer(buf, np.uint8).reshape(h, w)
-                with self._left_lock:
-                    self._left_q.append((ts, frame))
-            if not self.procs.stop_event.is_set():
-                print("left camera grabber stopped; retrying in 5 s", flush=True)
-                time.sleep(5.0)
-
-    def _left_partner(self, ts_r: float):
-        give_up = time.time() + 0.014
-        while not self.procs.stop_event.is_set():
-            with self._left_lock:
-                q = list(self._left_q)
-            best = min(q, key=lambda x: abs(x[0] - ts_r)) if q else None
-            if best is not None and abs(best[0] - ts_r) < 0.012:
-                return best
-            if (q and q[-1][0] > ts_r + 0.012) or time.time() > give_up:
-                return best
-            time.sleep(0.001)
-        return None
-
-    # --- Thread 2: Overlay Reader (poses, gaze, acks, toggle, quit, caps, diagnostics) ---
-
-    def _overlay_reader_loop(self, ovl: subprocess.Popen) -> None:
-        import numpy as np
-
-        ack_w, ack_t = 0, time.time()
-        pose_w, gaze_w, pose_t = 0, 0, time.time()
-        while not self.procs.stop_event.is_set():
-            raw = ovl.stdout.read(OVERLAY_REC_SIZE)
-            if len(raw) < OVERLAY_REC_SIZE:
-                return
-            rec = parse_overlay_record(raw)
-            if rec is None:
-                continue
-            now = time.time()
-            if rec.kind == "ack":
-                with self._ack_cv:
-                    self._ack_n += 1
-                    self._ack_cv.notify_all()
-                ack_w += 1
-                if now - ack_t >= 2.0:
-                    self._state["panel_fps"] = ack_w / (now - ack_t)
-                    ack_t, ack_w = now, 0
-            elif rec.kind == "quit":
-                print("Quit pressed in dashboard: shutting down Frame Tint cleanly", flush=True)
-                self.procs.terminate_all()
-                os._exit(0)
-            elif rec.kind == "toggle":
-                self._state["paused"] = not rec.on
-                print("Frame Tint is now", "PAUSED (hidden)" if not rec.on else "ON", flush=True)
-            elif rec.kind == "caps":
-                gpu_ok = bool(rec.caps & CAP_GPU_COMPOSE) and self.cfg.gpu_compose and self.shm is not None
-                self._state["gpu_compose"] = gpu_ok
-                print(f"overlay capabilities: gpu_compose={'ON' if gpu_ok else 'OFF'}", flush=True)
-            elif rec.kind == "diag":
-                self._state["delivery"] = rec.diag
-            elif rec.kind == "tune" and rec.tune is not None:
                 self._handle_dash_tune(*rec.tune)
-            elif rec.kind == "gaze":
-                ok, gx, gy = rec.gaze
-                self._state["gaze"] = (now, ok, gx, gy)
-                if ok:
-                    gaze_w += 1
-            elif rec.kind == "pose":
-                m = np.array(rec.pose, dtype=np.float64).reshape(3, 4)
-                self.poses.push(now, m[:, :3], m[:, 3])
-                pose_w += 1
-                if now - pose_t >= 2.0:
-                    dt = now - pose_t
-                    self._state["pose_fps"] = pose_w / dt
-                    self._state["gaze_fps"] = gaze_w / dt
-                    pose_t, pose_w, gaze_w = now, 0, 0
+            except Exception as exc:
+                self._trouble("dashboard", exc)
+
+    def set_paused(self, on: bool) -> None:
+        if on == self._paused:
+            return
+        self._paused = on
+        self.procs.pause(on)
+        if not on:
+            self.gate.poke()
+            self.things_gate.poke()
+        print("Frame Tint is now", "PAUSED (hidden)" if on else "ON", flush=True)
 
     def _handle_dash_tune(self, action: int, val: float) -> None:
-        models_dir = os.path.join(self.cfg.root, "models")
-        conf_path = os.path.expanduser("~/.config/frametint/frametint.conf")
-        if action == 1:
-            self.tune.apply_query({"vivid": [str(val)]}, models_dir)
-        elif action == 2:
-            self.tune.apply_query({"balance": [str(val)]}, models_dir)
-        elif action == 3:
-            self.tune.apply_query({"steady": [str(val)]}, models_dir)
-        elif action == 4:
-            self.tune.apply_query({"remote": ["1" if val > 0.5 else "0"]}, models_dir)
-        elif action == 5:
-            self.tune.apply_query({"fovea": ["1" if val > 0.5 else "0"]}, models_dir)
-        elif action == 6:
-            self.tune.apply_query({"solid": ["1" if val > 0.5 else "0"]}, models_dir)
+        numbers = {1: "vivid", 2: "balance", 3: "steady"}
+        switches = {4: "remote", 5: "fovea", 6: "solid"}
+        presets = {
+            0: {"vivid": ["1.8"], "balance": ["0.75"], "steady": ["0.25"]},
+            1: {"vivid": ["2.5"], "balance": ["0.65"], "steady": ["0.40"]},
+            2: {"vivid": ["1.6"], "balance": ["0.90"], "steady": ["0.20"]},
+        }
+        if action in numbers:
+            self.tune.apply_query({numbers[action]: [str(val)]}, self.models_dir)
+        elif action in switches:
+            self.tune.apply_query({switches[action]: ["1" if val > 0.5 else "0"]}, self.models_dir)
         elif action == 7:
-            presets = {
-                0: {"vivid": ["1.8"], "balance": ["0.75"], "steady": ["0.25"]},
-                1: {"vivid": ["2.5"], "balance": ["0.65"], "steady": ["0.40"]},
-                2: {"vivid": ["1.6"], "balance": ["0.90"], "steady": ["0.20"]},
-            }
-            p = presets.get(int(round(val)))
-            if p:
-                self.tune.apply_query(p, models_dir)
-        elif action == 8 and os.path.isdir(models_dir):
-            files = sorted(f for f in os.listdir(models_dir) if f.endswith((".onnx", ".mnn")) and "fastsam" not in f.lower())
+            self.tune.apply_query(presets.get(int(round(val)), {}), self.models_dir)
+        elif action == 8:
+            files = list_color_models(self.models_dir)
             if files:
                 cur = self.tune.snapshot()["model"]
                 idx = files.index(cur) if cur in files else 0
                 nxt = files[(idx + (1 if val >= 0 else -1)) % len(files)]
-                self.tune.apply_query({"model": [nxt]}, models_dir)
+                self.tune.apply_query({"model": [nxt]}, self.models_dir)
                 print(f"dashboard: switched model to {nxt}", flush=True)
         elif action == 9:
-            try:
-                save_tune_to_conf(self.tune.snapshot(), conf_path)
-                print("dashboard: saved settings to frametint.conf", flush=True)
-            except Exception as exc:
-                print(f"dashboard: could not save config: {exc}", flush=True)
+            save_tune_to_conf(self.tune.snapshot(), os.path.join(CONF_DIR, "frametint.conf"))
+            print("dashboard: saved settings to frametint.conf", flush=True)
 
-    # --- Thread 3: Colorizer & Memory Writer ---
+    # --- Color model ---
 
-    def _mem_writer_loop(self) -> None:
-        while not self.procs.stop_event.is_set():
-            with self._mem_cv:
-                self._mem_cv.wait_for(lambda: self._mem_job is not None or self.procs.stop_event.is_set(), timeout=0.5)
-                if self.procs.stop_event.is_set() or self._mem_job is None:
-                    continue
-                job, self._mem_job = self._mem_job, None
-            t0 = time.perf_counter()
-            self.memory.write(*job)
-            self._ctick("memory", t0)
+    def _load_model(self, name: str, threads: int):
+        path = self.cfg.model_file(name, self.here)
+        if path.endswith(".mnn"):
+            return MnnColorizer(path, self.cfg.root, use_vulkan=self.cfg.model_vulkan, threads=threads)
+        return OnnxColorizer(path, threads=threads, model_type=self.cfg.model_type)
 
     def _colorer_loop(self) -> None:
+        active = _pin_cores(self.cfg.model_cores, self.all_cores, "color model")
+        model = None
+        loaded = refused = None
+        settings = None
+        last_seq = last_n = 0
+        t0 = time.monotonic()
+        self._last_full = None
+
+        while not self.procs.stop_event.is_set():
+            if self._paused:
+                time.sleep(0.1)
+                continue
+            tune = self.tune.snapshot()
+            try:
+                if tune["model"] not in (loaded, refused):
+                    try:
+                        model = None  # free the old one first
+                        model = self._load_model(tune["model"], max(1, len(active)))
+                        loaded, refused = tune["model"], None
+                        self._state["model_name"] = model.name
+                        self._fine("color model")
+                    except Exception as exc:
+                        self._trouble("color model", f"could not load {tune['model']}: {exc}")
+                        refused = tune["model"]
+                        if loaded is not None:
+                            self.tune.apply_query({"model": [loaded]}, self.models_dir)
+                            loaded = None  # load it again
+                if model is None:
+                    time.sleep(0.2)
+                    continue
+
+                now = time.monotonic()
+                chosen = (loaded, tune["model_contrast"], tune["remote"])
+                if chosen != settings:  # answers will look different: replace the old ones, do not average with them
+                    if settings is not None and self.memory is not None:
+                        self.memory.forget()
+                    settings = chosen
+                    self.gate.poke()
+                if not self.gate.ready(now):
+                    time.sleep(0.02)
+                    continue
+                frame = self._wait_frame(last_seq)
+                if frame is None:
+                    continue
+                last_seq = frame.seq
+                self._answer(frame, model, tune)
+                self.gate.answered(time.monotonic())
+                self._fine("color model")
+            except Exception as exc:
+                self._trouble("color model", exc)
+                time.sleep(0.5)
+
+            now = time.monotonic()
+            if now - t0 >= 4.0:
+                n = self._state["answers"]
+                self._state["ans_fps"] = (n - last_n) / (now - t0)
+                t0, last_n = now, n
+
+    def _answer(self, frame: Frame, model, tune: dict[str, Any]) -> None:
+        """Color one camera frame and hand the result to the follower and the memory."""
         import cv2
         import numpy as np
 
-        active = _pin_cores(self.cfg.model_cores, self.all_cores, "color model")
-        threads = max(1, len(active))
-        loaded_name: str | None = None
-        local_model: OnnxColorizer | None = None
-        last_seq = 0
-        t0, n0 = time.time(), 0
-        cast = None
-        last_full = None
-        n_ans = 0
-        mem_thread_started = False
+        tc = time.perf_counter()
+        pose = self.poses.sample_at(frame.when)
+        R = None if pose is None else pose[1]
+        g = cv2.remap(frame.raw, *self.model_maps, cv2.INTER_LINEAR)
+        gs = self.small_view(frame.raw)
+        n = self._state["answers"]
+        rect = None
+        if (
+            self.cfg.fovea_enabled
+            and tune["fovea"]
+            and R is not None
+            and self._last_full is not None
+            and n % self.cfg.fovea_every == self.cfg.fovea_every - 1
+        ):
+            rect = self.fovea.crop_rect(R, self._gaze, self.poses.latest(), time.monotonic())
+        view = g if rect is None else g[rect[1] : rect[1] + rect[2], rect[0] : rect[0] + rect[2]]
 
-        while not self.procs.stop_event.is_set():
-            if self._state["paused"]:
-                time.sleep(0.1)
-                continue
+        res = None
+        if self.remote is not None and tune["remote"]:
+            res = self.remote.colorize(view)  # prepares the picture itself
+        if res is None:
+            res = self._ask_model(model, view, tune["model_contrast"])
+        tc = self._ctick("model", tc)
 
-            tune = self.tune.snapshot()
-            want_model = tune["model"]
-            if want_model != loaded_name:
-                try:
-                    path = self.cfg.model_file(want_model, self.here)
-                    if path.endswith(".mnn"):
-                        local_model = MnnColorizer(path, self.cfg.root, use_vulkan=self.cfg.model_vulkan, threads=threads)
-                    else:
-                        local_model = OnnxColorizer(path, threads=threads, model_type=self.cfg.model_type)
-                    loaded_name = want_model
-                    self._state["model_name"] = local_model.name
-                    cast = None
-                except Exception as exc:
-                    print(f"could not load model {want_model}: {exc}", flush=True)
-                    if loaded_name is None:
-                        self._state["problem"] = f"could not load color model {want_model}: {exc}"
-                        return
-                    self.tune.model = loaded_name
-                    continue
+        ab = np.ascontiguousarray(res.ab.transpose(1, 2, 0), dtype=np.float32)
+        w, h = self.cfg.work_width, self.cfg.work_height
+        weight = None
+        if rect is None:
+            colors = cv2.resize(ab, (w, h), interpolation=cv2.INTER_LINEAR)
+            if R is not None:
+                self._last_full = (colors, R.copy())
+        else:
+            tf = time.perf_counter()
+            colors, mask = self.fovea.combine(ab, rect, self._last_full, R)
+            weight = 0.3 + 1.7 * mask
+            self.fovea.count += 1
+            self.fovea.ms = round(res.ms)
+            self.fovea.combine_ms = round((time.perf_counter() - tf) * 1000.0)
+        # Snapping colors to edges here, once per answer, instead of in every displayed picture saves a third of the
+        # display time, and patch borders that move with the sensor noise no longer flicker.
+        if self.cfg.snap_enabled:
+            mix = self.cfg.outline_mix
+            if mix < 0.0:
+                mix = 0.5 if res.source == "remote" else 1.0
+            colors = self._snap(colors, gs, R, tune["solid"], mix)
+        tc = self._ctick("edges", tc)
 
-            with self._lock:
-                raw, seq, pose = self._state["raw"], self._state["seq"], self._state["pose"]
-            if raw is None or seq == last_seq:
-                time.sleep(0.005)
-                continue
-            last_seq = seq
-            tc = time.perf_counter()
+        if self.memory is not None and R is not None:
+            self.memory.write(colors, gs, R, weight)
+            tc = self._ctick("memory", tc)
+        typical = self.memory.typical_color() if self.memory is not None else None
+        if typical is None and rect is None:
+            lit = gs[::4, ::4] > 8
+            if lit.sum() > 100:
+                typical = np.median(colors[::4, ::4][lit], axis=0)
+        if typical is not None:
+            typical = np.clip(typical, -25.0, 25.0).astype(np.float32)
+            self._cast = typical if self._cast is None else self._cast * 0.7 + typical * 0.3
 
-            g = cv2.remap(raw, self.model_maps[0], self.model_maps[1], cv2.INTER_LINEAR)
-            rect = None
-            if (
-                self.cfg.fovea_enabled
-                and tune["fovea"]
-                and pose is not None
-                and last_full is not None
-                and n_ans % self.cfg.fovea_every == self.cfg.fovea_every - 1
-            ):
-                rect = self.fovea.crop_rect(pose[1], self._state["gaze"], self.poses.latest(), time.time())
-            view = g if rect is None else g[rect[1] : rect[1] + rect[2], rect[0] : rect[0] + rect[2]]
+        self.follower.update(colors, gs, R)
+        self._state["answers"] += 1
+        self._state["model_ms"] = res.ms
+        self._ctick("finish", tc)
 
-            res = self.remote.colorize(view) if (self.remote is not None and tune["remote"]) else None
-            if res is None:
-                res = local_model.colorize(view, apply_contrast=tune["model_contrast"])
+    def _ask_model(self, model, view, contrast: bool):
+        """The headset model's answer, asked a second way if the first one has no color in it.
 
-            ab, x_small, ms = res.ab, res.gray_small, res.ms
-            n_ans += 1
-            tc = self._ctick("model", tc)
+        DDColor-tiny sometimes answers plain gray for a whole picture. A contrast boost beforehand causes that often (7-12
+        of 29 test pictures, against 0-2 without), so it is off by default, and the other way usually works when one fails.
+        """
+        import numpy as np
 
-            # White balance (smoothed & clamped median chroma removal on whole-view frames)
-            if tune["balance"] > 0.0:
-                ok = x_small[::4, ::4] > 0.03
-                if rect is None and ok.sum() > 100:
-                    med = np.clip(
-                        np.array([np.median(ab[0][::4, ::4][ok]), np.median(ab[1][::4, ::4][ok])], np.float32),
-                        -25.0,
-                        25.0,
-                    )
-                    cast = med if cast is None else cast * 0.7 + med * 0.3
-                if cast is not None:
-                    ab = ab - (tune["balance"] * cast)[:, None, None]
+        def chroma(res) -> float:
+            return float(np.abs(res.ab).mean())
 
-            pw, ph = self.cfg.work_width, self.cfg.work_height
-            gs = cv2.resize(g, (pw, ph), interpolation=cv2.INTER_AREA)
-            weight = None
-            if rect is None:
-                small = np.stack([
-                    cv2.resize(ab[0], (pw, ph), interpolation=cv2.INTER_AREA),
-                    cv2.resize(ab[1], (pw, ph), interpolation=cv2.INTER_AREA),
-                ])
-                if pose is not None:
-                    last_full = (small, pose[1].copy())
-            else:
-                tf = time.perf_counter()
-                small, mask = self.fovea.combine(ab, rect, last_full, pose[1])
-                weight = 0.3 + 1.7 * mask
-                self.fovea.count += 1
-                self.fovea.ms = round(ms)
-                self.fovea.combine_ms = round((time.perf_counter() - tf) * 1000.0)
-            tc = self._ctick("prepare", tc)
+        res = model.colorize(view, apply_contrast=contrast)
+        if chroma(res) < self.COLORLESS:
+            other = model.colorize(view, apply_contrast=not contrast)
+            self._state["colorless"] += 1
+            if chroma(other) > chroma(res):
+                return other
+        return res
 
-            if self.memory is not None and pose is not None:
-                if not mem_thread_started:
-                    mem_thread_started = True
-                    threading.Thread(target=self._mem_writer_loop, daemon=True, name="mem_writer").start()
-                with self._mem_cv:
-                    self._mem_job = (small, gs, pose[1], weight)
-                    self._mem_cv.notify()
+    def _snap(self, colors, gs, R, solid: bool, mix: float):
+        """One color per object outline or image patch, so that colors end where things end."""
+        import numpy as np
 
-            if rect is None or self.memory is None or pose is None:
-                self.follower.update(small, gs, None if pose is None else pose[1])
+        th = self.things
+        if th is None or th.cur is None:
+            return self.regions.flatten(colors, gs, solid=solid)[0]
+        labels = self.regions.labels(gs)
+        outlines = th.carry(gs, self.follower.K, self.follower.Ki, R)
+        return np.ascontiguousarray(paint_things(colors, labels, self.regions.n, outlines, solid=solid, mix=mix))
 
-            with self._lock:
-                self._state["mem"] = self.memory is not None and pose is not None
-                prev_ab = self._state["ab"]
-                sm = self.cfg.answer_smooth
-                self._state["ab"] = small if prev_ab is None else prev_ab * sm + small * (1.0 - sm)
-                self._state["answers"] += 1
-                self._state["model_ms"] = ms
-            self._ctick("finish", tc)
+    # --- Object outlines (FastSAM) ---
 
-            n0 += 1
-            now = time.time()
-            if now - t0 >= 4.0:
-                self._state["ans_fps"] = n0 / (now - t0)
-                t0, n0 = now, 0
-
-    # --- Thread 4: Object Outliner (FastSAM) ---
-
-    def _outliner_loop(self) -> None:
-        import cv2
-
-        if not self.cfg.things_enabled or not self.cfg.snap_enabled:
-            return
-        seg = None
-        active = _pin_cores(self.cfg.things_cores, self.all_cores, "outline model")
-        # Prefer MNN Vulkan FastSAM (~17.6 ms on Adreno 750 GPU) when fastsam.mnn + libftmnn.so are present.
-        mnn_path = self.cfg.model_file(self.cfg.things_model if self.cfg.things_model.endswith(".mnn") else "fastsam.mnn", self.here)
+    def _load_segmenter(self, threads: int):
+        name = self.cfg.things_model
+        if "edgesam" in name.lower():
+            return EdgeSamSegmenter(self.cfg.model_file(name, self.here), threads=threads)
+        # Prefer the MNN build of FastSAM when fastsam.mnn + libftmnn.so are present.
+        mnn_path = self.cfg.model_file(name if name.endswith(".mnn") else "fastsam.mnn", self.here)
         if os.path.exists(mnn_path):
             try:
-                seg = MnnFastSAMSegmenter(mnn_path, self.cfg.root, use_vulkan=self.cfg.things_vulkan, threads=max(1, len(active)))
+                return MnnFastSAMSegmenter(mnn_path, self.cfg.root, use_vulkan=self.cfg.things_vulkan, threads=threads)
             except Exception as exc:
                 print(f"MNN outline model unavailable ({type(exc).__name__}: {exc}); falling back to ONNX", flush=True)
-        if seg is None:
-            path = self.cfg.model_file(self.cfg.things_model, self.here)
-            try:
-                seg = FastSAMSegmenter(path, threads=max(1, len(active)))
-            except Exception as exc:
-                print(f"no outline model ({type(exc).__name__}: {exc}); colors follow edges only", flush=True)
-                return
+        return FastSAMSegmenter(self.cfg.model_file(name, self.here), threads=threads)
 
-        tracker = ThingTracker(self.follower.w, self.follower.h)
+    def _outliner_loop(self) -> None:
+        if not self.cfg.things_enabled or not self.cfg.snap_enabled:
+            return
+        active = _pin_cores(self.cfg.things_cores, self.all_cores, "outline model")
+        try:
+            seg = self._load_segmenter(max(1, len(active)))
+        except Exception as exc:
+            print(f"no outline model ({type(exc).__name__}: {exc}); colors follow edges only", flush=True)
+            return
+
+        tracker = ThingTracker(self.cfg.work_width, self.cfg.work_height)
         self.things = tracker
         last_seq = 0
         while not self.procs.stop_event.is_set():
-            if self._state["paused"]:
-                time.sleep(0.1)
+            if self._paused or not self.things_gate.ready(time.monotonic()):
+                time.sleep(0.05)
                 continue
-            with self._lock:
-                raw, seq, pose = self._state["raw"], self._state["seq"], self._state["pose"]
-            if raw is None or seq == last_seq:
-                time.sleep(0.01)
+            frame = self._wait_frame(last_seq)
+            if frame is None:
                 continue
-            last_seq = seq
+            last_seq = frame.seq
             t0 = time.perf_counter()
-            g = cv2.remap(raw, self.view_maps[0], self.view_maps[1], cv2.INTER_LINEAR)
-            lab, n_things = seg.label_map(g, tracker.w, tracker.h)
-            tracker.update(lab, cv2.resize(g, (tracker.w, tracker.h), interpolation=cv2.INTER_AREA), None if pose is None else pose[1])
-            dt = time.perf_counter() - t0
-            self._state["things"] = n_things
-            self._state["things_ms"] = dt * 1000.0
-            rem = self.cfg.things_every - dt
-            if rem > 0:
-                time.sleep(rem)
-
-    # --- Thread 5: Overlay Sender & Composer ---
-
-    def _start_overlay(self) -> subprocess.Popen | None:
-        if not self.cfg.overlay_cmd:
-            return None
-        exe = self.cfg.overlay_cmd[0]
-        if not (os.path.exists(exe) or shutil.which(exe)):
-            print("no in-headset panel (ftoverlay not built); browser preview only", flush=True)
-            return None
-        import numpy as np
-
-        width = 2.0 * self.cfg.dist * np.tan(np.radians(self.cfg.view_deg / 2.0)) * self.cfg.scale
-        cmd = (
-            list(self.cfg.overlay_cmd)
-            + [f"{width:.3f}", f"{self.cfg.dist:.3f}", f"{self.cfg.alpha:.3f}", "poses"]
-            + (["sbs"] if self.stereo else [])
-            + (["gaze"] if self.cfg.fovea_enabled else [])
-        )
-        env = dict(os.environ, FT_TEXEL=self.cfg.texel_aspect)
-        if self.shm is not None:
-            env["FT_SHM"] = self.cfg.shm_path
-
-        rest_cores = (self.all_cores - set(self.cfg.model_cores) - set(self.cfg.display_cores)) or self.all_cores
-
-        def _preexec():
             try:
-                os.sched_setaffinity(0, rest_cores)
-            except Exception:
-                pass
+                gs = self.small_view(frame.raw)
+                labels, n = seg.label_map(gs, tracker.w, tracker.h)
+                pose = self.poses.sample_at(frame.when)
+                tracker.update(labels, gs, None if pose is None else pose[1])
+                self.things_gate.answered(time.monotonic())
+                self._state["things"] = n
+                self._fine("outline model")
+            except Exception as exc:
+                self._trouble("outline model", exc)
+                time.sleep(1.0)
+            dt = time.perf_counter() - t0
+            self._state["things_ms"] = dt * 1000.0
+            if self.cfg.things_every > dt:
+                time.sleep(self.cfg.things_every - dt)
 
-        try:
-            ovl = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=self.here, env=env, preexec_fn=_preexec)
-            self.procs.register(ovl)
-            threading.Thread(target=self._overlay_reader_loop, args=(ovl,), daemon=True, name="overlay_reader").start()
-            return ovl
-        except Exception as exc:
-            print(f"could not start in-headset panel: {exc}", flush=True)
-            return None
+    # --- Display ---
 
-    def _blend_colors(self, gray_work, R, tune: dict[str, Any], guide_out=None):
-        """Return working-res (fh, fw, 2) float32 Lab a,b plus optional upsampled (2, OH, OW)."""
+    def _colors(self, gs, R, tune: dict[str, Any]):
+        """(h, w, 2) float32 Lab a,b for a small gray picture seen with head rotation R."""
         import cv2
         import numpy as np
 
+        w, h = self.cfg.work_width, self.cfg.work_height
+        if self.follower.ans is None:
+            return np.zeros((h, w, 2), np.float32)
         t0 = time.perf_counter()
-        gs = cv2.resize(gray_work, (self.follower.w, self.follower.h), interpolation=cv2.INTER_AREA)
-        fresh, miss = self.follower.render(gs, R)
+        cast = 0.0 if self._cast is None else self._cast * tune["balance"]
+        fresh, miss, inside = self.follower.render(gs, R)
         atten = 0.25 if tune["solid"] else 0.5
-        fresh = fresh * (1.0 - atten * smoothstep(miss.astype(np.float32), 30, 80))[..., None]
+        fresh = (fresh - cast) * (1.0 - atten * smoothstep(miss.astype(np.float32), 30, 80))[..., None]
+        known = inside & (miss[2::4, 2::4] < self.MISFIT)
+        if not inside.all():
+            # Just turned into view: the follower can only smear its last edge pixels there. Fade to gray instead.
+            seen = cv2.GaussianBlur(cv2.erode(inside.astype(np.float32), None), (0, 0), 1.0, borderType=cv2.BORDER_REPLICATE)
+            fresh *= cv2.resize(seen, (w, h), interpolation=cv2.INTER_LINEAR)[..., None]
         t0 = self._tick("follow", t0)
 
-        if self.memory is not None and self._state["mem"] and R is not None:
+        if self.memory is not None and R is not None:
             mab, mL, c = self.memory.read(R)
-            gq = cv2.GaussianBlur(cv2.resize(gs, (mL.shape[1], mL.shape[0]), interpolation=cv2.INTER_AREA), (0, 0), 1.5).astype(np.float32)
-            wm = c * (1.0 - smoothstep(np.abs(gq - mL), self.TH[0], self.TH[1]))
-            wm = cv2.resize(cv2.GaussianBlur(wm, (0, 0), 1.0), (self.follower.w, self.follower.h), interpolation=cv2.INTER_LINEAR)[..., None]
-            mab = cv2.resize(np.ascontiguousarray(mab.transpose(1, 2, 0)), (self.follower.w, self.follower.h), interpolation=cv2.INTER_LINEAR)
+            mh, mw = mL.shape
+            gq = cv2.GaussianBlur(cv2.resize(gs, (mw, mh), interpolation=cv2.INTER_AREA), (0, 0), 1.5).astype(np.float32)
+            wm = c * (1.0 - smoothstep(np.abs(gq - mL), *self.TH))
+            known |= wm[1::2, 1::2] > 0.5
+            wm = cv2.resize(cv2.GaussianBlur(wm, (0, 0), 1.0), (w, h), interpolation=cv2.INTER_LINEAR)[..., None]
+            mab = cv2.resize(np.ascontiguousarray(mab), (w, h), interpolation=cv2.INTER_LINEAR) - cast
             fresh = mab * wm + fresh * (1.0 - wm)
-        t0 = self._tick("memory", t0)
+            t0 = self._tick("memory", t0)
+        novel = 1.0 - float(known.mean())
+        self.gate.note(novel)
+        self.things_gate.note(novel)
 
+        fresh = np.ascontiguousarray(fresh, dtype=np.float32)
         if self.cfg.snap_enabled:
-            fresh = np.ascontiguousarray(fresh, dtype=np.float32)
-            th = self.things
-            if th is not None and th.cur is not None:
-                pl = self.regions.labels(gs)
-                R0 = th.cur[2]
-                Hm = rotation_homography(self.follower.K, self.follower.Ki, R0, R) if (R is not None and R0 is not None) else None
-                fresh = guided_filter(paint_things(fresh, pl, self.regions.n, th.carry(gs, Hm), solid=tune["solid"]), gs, 2, 0.0008)
-            else:
-                flat, _ = self.regions.flatten(fresh, gs, solid=tune["solid"])
-                fresh = guided_filter(flat, gs, 3, 0.001)
-        t0 = self._tick("edges", t0)
-
+            fresh = guided_filter(fresh, gs, 2, 0.0008)
+            t0 = self._tick("edges", t0)
         fresh = apply_vivid(fresh, tune["vivid"])
-        t0 = self._tick("vivid", t0)
-
         if tune["steady"] < 1.0:
             fresh = self.steady_filter.apply(fresh, gs, R, self.follower.K, self.follower.Ki, tune["steady"])
-            t0 = self._tick("steady", t0)
-
-        self._stereo_src = (np.ascontiguousarray(fresh, dtype=np.float32), gs)
-        return fresh, gs, t0
-
-    def _panel_sender_loop(self, box: dict[str, Any], box_cv: threading.Condition) -> None:
-        while not self.procs.stop_event.is_set():
-            with box_cv:
-                box_cv.wait_for(lambda: box["msg"] is not None or box["ovl"] is None or self.procs.stop_event.is_set(), timeout=0.5)
-                if self.procs.stop_event.is_set() or box["ovl"] is None:
-                    return
-                if box["msg"] is None:
-                    continue
-                msg, box["msg"] = box["msg"], None
-                k, box["pend"] = box["pend"], -1
-                if k >= 0:
-                    box["flight"] = k
-            try:
-                n = self._ack_n
-                box["ovl"].stdin.write(msg)
-                box["ovl"].stdin.flush()
-                if k >= 0:
-                    with self._ack_cv:
-                        self._ack_cv.wait_for(lambda: self._ack_n != n or self.procs.stop_event.is_set(), timeout=0.5)
-            except (BrokenPipeError, OSError):
-                print("in-headset panel stopped; continuing with browser preview", flush=True)
-                box["ovl"] = None
-                return
+        self._tick("steady", t0)
+        return np.ascontiguousarray(fresh, dtype=np.float32)
 
     def _composer_loop(self) -> None:
+        if OverlayLink.available(self.cfg.overlay_cmd):
+            self.link.start()
+            if self.stereo:
+                threading.Thread(target=self._left_eye_thread, daemon=True, name="left_eye").start()
+                threading.Thread(target=self._reader_left_loop, daemon=True, name="reader_left").start()
+                print(
+                    f"stereo enabled: each eye {self.cfg.out_width}x{self.cfg.out_height}, shift {self.eye_shift} px",
+                    flush=True,
+                )
+        elif self.cfg.overlay_cmd:
+            print("no in-headset panel (ftoverlay not built); browser preview only", flush=True)
+        threading.Thread(target=self._preview_loop, daemon=True, name="preview").start()
+
+        _pin_cores(self.cfg.display_cores, self.all_cores, "display")
+        last_seq = 0
+        rate = _Rate()
+        while not self.procs.stop_event.is_set():
+            if self._paused:
+                time.sleep(0.05)
+                continue
+            frame = self._wait_frame(last_seq)
+            if frame is None:
+                continue
+            last_seq = frame.seq
+            try:
+                self._compose(frame)
+                self._fine("display")
+            except Exception as exc:
+                self._trouble("display", exc)
+            now = time.monotonic()
+            late = (now - frame.arrived) * 1000.0
+            self._times["behind"] = late if "behind" not in self._times else self._times["behind"] * 0.9 + late * 0.1
+            self._state["disp_fps"] = rate.count(now)
+            self._state["shown"] += 1
+
+    def _left_eye_thread(self) -> None:
+        _pin_cores(self.cfg.left_cores, self.all_cores, "left eye")
+        self.left_worker.run(self.procs.stop_event, self._tick)
+
+    def _compose(self, frame: Frame) -> None:
+        """Turn one camera frame into a picture for the panel (and the browser, if someone is looking)."""
         import cv2
         import numpy as np
 
-        ovl = self._start_overlay()
-        box: dict[str, Any] = {"ovl": ovl, "msg": None, "pend": -1, "flight": -1}
-        box_cv = threading.Condition()
-        if ovl is not None:
-            try:
-                import fcntl
-                fcntl.fcntl(ovl.stdin.fileno(), 1031, 1 << 20)
-            except Exception:
-                pass
-            threading.Thread(target=self._panel_sender_loop, args=(box, box_cv), daemon=True, name="panel_sender").start()
+        cfg, link = self.cfg, self.link
+        tune = self.tune.snapshot()
+        ow, oh, w, h = cfg.out_width, cfg.out_height, cfg.work_width, cfg.work_height
+        cam = (frame.raw.shape[1], frame.raw.shape[0])
+        grid = (self._grids[0].shape[1], self._grids[0].shape[0])
+        eye_bytes = raw_eye_bytes((w, h), cam, grid)
 
-        left_worker = None
-        sbs_fallback = None
-        if self.stereo and ovl is not None:
-            left_worker = LeftEyeWorker(self.left_maps, self.cfg.out_width, self.cfg.out_height, self.cfg.left_cores, self.all_cores)
-            threading.Thread(target=left_worker.run, args=(self.procs.stop_event, self._tick), daemon=True, name="left_eye").start()
-            threading.Thread(target=self._reader_left_loop, daemon=True, name="reader_left").start()
-            sbs_fallback = np.zeros((self.cfg.out_height, 2 * self.cfg.out_width, 4), np.uint8)
-            sbs_fallback[..., 3] = 255
-            print(f"stereo enabled: each eye {self.cfg.out_width}x{self.cfg.out_height}, shift {self.eye_shift} px", flush=True)
+        # Three ways to make the panel picture, fastest first
+        gpu = link.gpu and cfg.gpu_compose and self.shm is not None and not tune["sharp"]
+        fits = self.shm is not None and eye_bytes * (2 if self.stereo else 1) <= self.shm[0].size
+        raw = gpu and link.gpu_raw and cfg.gpu_rectify and fits and not tune["degrain"]
+        self._state["path"] = "GPU" if raw else "GPU colors only" if gpu else "CPU"
 
-        _pin_cores(self.cfg.display_cores, self.all_cores, "display")
-        ow, oh = self.cfg.out_width, self.cfg.out_height
-        pw, ph = self.cfg.work_width, self.cfg.work_height
-        last_seq = 0
-        f0, fn = time.time(), 0
+        raw_l = None
+        if self.left_worker is not None:
+            t0 = time.perf_counter()
+            raw_l = self.left_frames.partner(frame.ts)
+            self._tick("left wait", t0)
+        ticket = 0
+        if raw_l is not None:
+            lv = (self._levels["lo"], self._levels["hi"])
+            ticket = self.left_worker.ask(
+                LeftJob(raw_l, self._stereo_src, not raw, not gpu, tune["degrain"], tune["contrast"], lv)
+            )
 
-        while not self.procs.stop_event.is_set():
-            if self._state["paused"]:
-                time.sleep(0.1)
-                continue
-            with self._lock:
-                raw = self._state["raw"]
-                seq = self._state["seq"]
-                ab_fallback = self._state["ab"]
-                pose = self._state["pose"]
-                arrived = self._state["last"]
-                ts_r = self._state["ts"]
-                viewers = self._viewers
-                gpu_compose = self._state["gpu_compose"]
-            if raw is None or seq == last_seq:
-                time.sleep(0.003)
-                continue
-            last_seq = seq
-            tune = self.tune.snapshot()
-            use_gpu_path = gpu_compose and self.shm is not None and not tune["sharp"] and self.follower.ans is not None
-
-            asked = False
-            if left_worker is not None:
-                pr = self._left_partner(ts_r)
-                if pr is not None:
-                    gap = abs(pr[0] - ts_r) * 1000.0
-                    self._state["pair_ms"] = self._state["pair_ms"] * 0.9 + gap * 0.1
-                    if gap >= 12.0:
-                        self._state["mispairs"] += 1
-                    left_worker.ask(pr[1], self._stereo_src, not use_gpu_path, tune["degrain"], tune["contrast"], dict(self._levels))
-                    asked = True
-
-            t_start = t0 = time.perf_counter()
-            g = cv2.remap(raw, self.view_maps[0], self.view_maps[1], cv2.INTER_LINEAR)
-            g_out = g if ow == pw else cv2.remap(raw, self.out_maps[0], self.out_maps[1], cv2.INTER_LINEAR)
+        t_start = t0 = time.perf_counter()
+        pose = self.poses.sample_at(frame.when, wait=0.004)
+        if pose is not None:
+            self._state["pose_age"] = self._state["pose_age"] * 0.9 + abs(frame.when - pose[0]) * 100.0
+        gs = self.small_view(frame.raw)
+        g_out = curves = None
+        if raw:
+            curves = self.tone.update(gs, tune["contrast"], self._levels)
+        else:
+            g_out = cv2.remap(frame.raw, *self.out_maps, cv2.INTER_LINEAR)
             if tune["degrain"]:
                 g_out = cv2.medianBlur(g_out, 3)
             if tune["contrast"] > 0.0:
                 g_out = stretch_contrast(g_out, tune["contrast"], self._levels)
-            t0 = self._tick("straighten", t0)
+        t0 = self._tick("straighten", t0)
 
-            fresh_ab = None
-            ab_full = None
-            if self.follower.ans is not None:
-                fresh_ab, gs, t_after = self._blend_colors(g, None if pose is None else pose[1], tune, g_out)
-                if not use_gpu_path or (viewers > 0 and (self._state["shown"] + 1) % 2 == 0):
-                    if tune["sharp"]:
-                        ab_full = guided_upsample(fresh_ab, gs, g_out).transpose(2, 0, 1)
-                    else:
-                        ab_full = cv2.resize(fresh_ab, (ow, oh), interpolation=cv2.INTER_LINEAR).transpose(2, 0, 1)
-                self._tick("upsize", t_after)
-            elif ab_fallback is not None:
-                ab_full = np.stack([
-                    cv2.resize(ab_fallback[0], (ow, oh), interpolation=cv2.INTER_LINEAR),
-                    cv2.resize(ab_fallback[1], (ow, oh), interpolation=cv2.INTER_LINEAR),
-                ])
-            t0 = self._tick("colors", t0)
+        try:
+            ab = self._colors(gs, None if pose is None else pose[1], tune)
+            self._fine("colors")
+        except Exception as exc:  # better a gray picture than none
+            self._trouble("colors", exc)
+            ab = np.zeros((h, w, 2), np.float32)
+        self._stereo_src = (ab, gs)
+        t0 = self._tick("colors", t0)
 
-            out_bgr = None
-            if not use_gpu_path or (viewers > 0 and (self._state["shown"] + 1) % 2 == 0):
-                out_bgr = cv2.cvtColor(g_out, cv2.COLOR_GRAY2BGR) if ab_full is None else lab_to_bgr(g_out, ab_full)
+        bgr = None
+        if link.connected and not gpu:
+            bgr = self._finish(g_out, gs, ab, tune["sharp"])
             t0 = self._tick("picture", t0)
+        if self._viewers > 0 and self._state["shown"] % 2 == 0:
+            with self._preview_cv:
+                if self._preview_job is None:  # still busy with the last one: skip
+                    self._preview_job = (frame.raw, g_out, gs, ab, tune, bgr)
+                    self._preview_cv.notify_all()
 
-            ovl_now = box["ovl"]
-            if ovl_now is not None:
-                try:
-                    pm = (
-                        np.hstack([pose[1], pose[2][:, None]]).astype(np.float32)
-                        if (self.cfg.pin_to_room and pose is not None)
-                        else np.zeros((3, 4), np.float32)
-                    )
-                    pinned = self.cfg.pin_to_room and pose is not None
-                    slot = -1
-                    if self.shm is not None:
-                        with box_cv:
-                            slot = next(i for i in (0, 1, 2) if i != box["flight"] and i != box["pend"])
+        if link.connected:
+            slot = link.free_slot() if self.shm is not None else -1
+            if slot >= 0 or self.shm is None:
+                left = self.left_worker.wait(ticket) if raw_l is not None else None
+                self._post(slot, raw, gpu, pose, frame.raw, raw_l, curves, g_out, ab, bgr, left, cam, grid)
+        self._tick("panel", t0)
+        self._tick("total", t_start)
 
-                    if use_gpu_path and slot >= 0:
-                        # Compact FTL1 layout in SHM: L (uint8) + ab (uint8 +128) -> Vulkan compute shader
-                        fh, fw = fresh_ab.shape[:2]
-                        flat = self.shm[slot].ravel()
-                        l_bytes = ow * oh
-                        ab_bytes = fw * fh * 2
-                        flat[:l_bytes] = g_out.ravel()
-                        ab_u8 = np.clip(np.round(fresh_ab + 128.0), 0, 255).astype(np.uint8)
-                        flat[l_bytes : l_bytes + ab_bytes] = ab_u8.ravel()
-                        if left_worker is not None:
-                            ok_l = asked and left_worker.done.wait(0.15) and left_worker.result_gray is not None
-                            lg = left_worker.result_gray if ok_l else g_out
-                            lab_l = left_worker.result_ab if (ok_l and left_worker.result_ab is not None) else fresh_ab
-                            off = l_bytes + ab_bytes
-                            flat[off : off + l_bytes] = lg.ravel()
-                            flat[off + l_bytes : off + l_bytes + ab_bytes] = np.clip(np.round(lab_l + 128.0), 0, 255).astype(np.uint8).ravel()
-                        out_w = 2 * ow if self.stereo else ow
-                        msg = pack_ftl1(out_w, oh, pinned, pm.tobytes(), slot, fw, fh, self.eye_shift, self.stereo)
-                    else:
-                        if left_worker is not None:
-                            lpic = left_worker.result_bgr if (asked and left_worker.done.wait(0.15)) else None
-                            if lpic is None:
-                                lpic = out_bgr
-                            e = self.eye_shift
-                            buf = self.shm[slot] if slot >= 0 else sbs_fallback
-                            buf[:, : ow - e] = cv2.cvtColor(lpic, cv2.COLOR_BGR2RGBA)[:, e:]
-                            buf[:, ow + e :] = cv2.cvtColor(out_bgr, cv2.COLOR_BGR2RGBA)[:, : ow - e]
-                            pic = buf
-                        else:
-                            rgba = cv2.cvtColor(out_bgr, cv2.COLOR_BGR2RGBA)
-                            if slot >= 0:
-                                self.shm[slot][:] = rgba
-                                pic = self.shm[slot]
-                            else:
-                                pic = rgba
-                        if slot >= 0:
-                            msg = pack_fts1(pic.shape[1], pic.shape[0], pinned, pm.tobytes(), slot)
-                        else:
-                            msg = pack_ftv2(pic.shape[1], pic.shape[0], pinned, pm.tobytes(), pic.tobytes())
-                    with box_cv:
-                        box["msg"] = msg
-                        box["pend"] = slot
-                        box_cv.notify()
-                except Exception as exc:
-                    print(f"could not prepare panel picture: {exc}", flush=True)
+    def _finish(self, g_out, gs, ab, sharp: bool):
+        """Full-size BGR from full-size gray and small colors, on the CPU."""
+        import cv2
 
-            self._tick("panel", t0)
-            self._tick("total", t_start)
-            late = (time.time() - arrived) * 1000.0
-            self._times["behind"] = late if "behind" not in self._times else self._times["behind"] * 0.9 + late * 0.1
-            fn += 1
-            now = time.time()
-            if now - f0 >= 2.0:
-                self._state["disp_fps"] = fn / (now - f0)
-                f0, fn = now, 0
-            self._state["shown"] += 1
+        size = (g_out.shape[1], g_out.shape[0])
+        full = guided_upsample(ab, gs, g_out) if sharp else cv2.resize(ab, size, interpolation=cv2.INTER_LINEAR)
+        return lab_to_bgr(g_out, full.transpose(2, 0, 1))
 
-            if out_bgr is not None and viewers > 0 and self._state["shown"] % 2 == 0:
-                ok, jpg = cv2.imencode(".jpg", out_bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    def _post(self, slot, raw, gpu, pose, raw_r, raw_l, curves, g_out, ab, bgr, left, cam, grid) -> None:
+        import cv2
+        import numpy as np
+
+        cfg = self.cfg
+        ow, oh = cfg.out_width, cfg.out_height
+        pinned = cfg.pin_to_room and pose is not None
+        pm = np.hstack([pose[1], pose[2][:, None]]) if pinned else np.zeros((3, 4))
+        pose12 = pm.astype(np.float32).tobytes()
+        ab_size = (ab.shape[1], ab.shape[0])
+
+        def u8(x):
+            return np.clip(x + 128.5, 0, 255).astype(np.uint8)
+
+        if raw:
+            flat = self.shm[slot].reshape(-1)
+            eyes = [(self._grids[0], raw_r, ab)]
+            if raw_l is not None:
+                eyes.append((self._grids[1], raw_l, left.ab if left is not None and left.ab is not None else ab))
+            at = 0
+            for g, picture, colors in eyes:
+                for part in (g.view(np.uint8), curves, picture):
+                    flat[at : at + part.size] = part.reshape(-1)
+                    at += part.size
+                at = pad4(at)
+                flat[at : at + colors.size] = u8(colors).reshape(-1)
+                at = pad4(at + colors.size)
+            mirror = self.stereo and raw_l is None
+            msg = pack_ftr1(self._panel_w, oh, pinned, pose12, slot, ab_size, cam, grid, self.eye_shift, self.stereo, mirror)
+        elif gpu:
+            flat = self.shm[slot].reshape(-1)
+            eyes = [(g_out, ab)]
+            if self.stereo:
+                ok = left is not None and left.gray is not None
+                eyes.append((left.gray if ok else g_out, left.ab if ok and left.ab is not None else ab))
+            at = 0
+            for gray, colors in eyes:
+                flat[at : at + gray.size] = gray.reshape(-1)
+                at += gray.size
+                flat[at : at + colors.size] = u8(colors).reshape(-1)
+                at += colors.size
+            msg = pack_ftl1(self._panel_w, oh, pinned, pose12, slot, *ab_size, self.eye_shift, self.stereo)
+        else:
+            if slot >= 0:
+                buf = self.shm[slot]
+            else:
+                buf = np.zeros((oh, self._panel_w, 4), np.uint8)
+                buf[..., 3] = 255
+            if self.stereo:
+                e = self.eye_shift
+                other = left.bgr if left is not None and left.bgr is not None else bgr
+                buf[..., :3] = 0  # the slot may hold another layout
+                buf[..., 3] = 255
+                buf[:, : ow - e] = cv2.cvtColor(other, cv2.COLOR_BGR2RGBA)[:, e:]
+                buf[:, ow + e :] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGBA)[:, : ow - e]
+            else:
+                buf[:] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGBA)
+            if slot >= 0:
+                msg = pack_fts1(self._panel_w, oh, pinned, pose12, slot)
+            else:
+                msg = pack_ftv2(self._panel_w, oh, pinned, pose12, buf.tobytes())
+        self.link.post(msg, slot)
+
+    def _preview_loop(self) -> None:
+        """Browser pictures, made on a thread of their own so that watching them does not slow the headset's view."""
+        import cv2
+
+        while not self.procs.stop_event.is_set():
+            with self._preview_cv:
+                self._preview_cv.wait_for(lambda: self._preview_job is not None, timeout=0.5)
+                job = self._preview_job
+            if job is None:
+                continue
+            try:
+                raw, g_out, gs, ab, tune, bgr = job
+                if bgr is None:
+                    if g_out is None:
+                        g_out = cv2.remap(raw, *self.out_maps, cv2.INTER_LINEAR)
+                        g_out = stretch_contrast(g_out, tune["contrast"], dict(self._levels))
+                    bgr = self._finish(g_out, gs, ab, tune["sharp"])
+                ok, jpg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
                 if ok:
                     with self._jpeg_cv:
                         self._jpeg = jpg.tobytes()
                         self._jpeg_n += 1
                         self._jpeg_cv.notify_all()
+            except Exception as exc:
+                self._trouble("preview", exc)
+            with self._preview_cv:
+                self._preview_job = None
+
+    # --- Status ---
 
     def stats_dict(self) -> dict[str, Any]:
         s = self._state
         T = dict(self._times)
+        frame = self._frame
         panel_str = f"{s['panel_fps']:.0f}/s" if s["panel_fps"] >= 0 else "n/a"
-        parts = ", ".join(
-            f"{k} {T[k]:.0f}"
-            for k in ("straighten", "follow", "memory", "edges", "vivid", "steady", "upsize", "picture", "panel", "left eye")
-            if k in T
-        )
+        names = ("straighten", "follow", "memory", "edges", "steady", "picture", "panel", "left wait", "left eye")
+        parts = ", ".join(f"{k} {T[k]:.1f}" for k in names if k in T)
         disp = (
             f"display {s['disp_fps']:.0f} fps made, {panel_str} to headset, {T.get('total', 0):.0f} ms ({parts}), "
-            f"{T.get('behind', 0):.0f} ms behind; pose {s['pose_fps']:.0f}/s (off {abs(s['pose_age']):.1f} ms)"
+            f"{T.get('behind', 0):.0f} ms behind; pose {s['pose_fps']:.0f}/s (off {s['pose_age']:.1f} ms)"
         )
         if self.stereo:
-            disp += f"; stereo gap {s['pair_ms']:.1f} ms, {s['mispairs']} mispairs"
+            disp += f"; stereo gap {self.left_frames.gap_ms:.1f} ms, {self.left_frames.mispairs} mispairs"
         if self.cfg.fovea_enabled:
             disp += f"; gaze {s['gaze_fps']:.0f}/s, {self.fovea.count} fovea ({self.fovea.status})"
 
         out: dict[str, Any] = {
             "model": s["model_name"],
-            "gpu_compose": s["gpu_compose"],
+            "gpu_compose": s["path"].startswith("GPU"),
+            "path": s["path"],
+            "paused": self._paused,
+            "resting": self.gate.resting,
+            "novel": round(self.gate.novel * 100, 1),
             "cam_fps": s["cam_fps"],
             "ans_fps": s["ans_fps"],
             "model_ms": s["model_ms"],
             "answers": s["answers"],
-            "frames": s["frames"],
-            "problem": s["problem"],
+            "frames": frame.seq if frame else 0,
+            "dropped": s["dropped"],
+            "colorless": s["colorless"],
+            "problem": "; ".join(f"{k}: {v}" for k, v in dict(self._problems).items()),
             "things": s["things"],
             "things_ms": s["things_ms"],
             "remote": self.remote.status_text if self.remote is not None else "off",
-            "answer_ms": {k: round(v) for k, v in self._ctimes.items()},
-            "memory": round(self.memory.filled() * 100) if (self.memory is not None and s["mem"]) else -1,
-            "age": time.time() - s["last"] if s["last"] else -1,
+            "answer_ms": {k: round(v, 1) for k, v in dict(self._ctimes).items()},
+            "memory": round(self.memory.filled() * 100) if self.memory is not None else -1,
+            "age": time.monotonic() - frame.arrived if frame else -1,
             "disp": disp,
             "delivery": s["delivery"],
         }
@@ -963,11 +912,7 @@ class FrameTintPipeline:
             }
         return out
 
-    def run(self) -> None:
-        self.procs.install_signal_handlers()
-        rest = (self.all_cores - set(self.cfg.model_cores)) or self.all_cores
-        _pin_cores(rest, self.all_cores, "helper threads")
-
+    def start_threads(self) -> None:
         for name, target in (
             ("reader", self._reader_loop),
             ("colorer", self._colorer_loop),
@@ -976,15 +921,45 @@ class FrameTintPipeline:
         ):
             threading.Thread(target=target, daemon=True, name=name).start()
 
-        server = make_http_server(self, self.cfg.port)
-        print(f"status page: http://<headset-ip>:{self.cfg.port}  (Ctrl+C to stop)", flush=True)
+    def run(self) -> None:
+        self.procs.install_signal_handlers()
+        rest = (self.all_cores - set(self.cfg.model_cores)) or self.all_cores
+        _pin_cores(rest, self.all_cores, "helper threads")
+        self.start_threads()
+
+        server = None
         try:
-            server.serve_forever()
+            server = make_http_server(self, self.cfg.port, self.web_key, self.cfg.bind)
+            print(f"status page: {web_url(self.cfg.port, self.web_key)}  (Ctrl+C to stop)", flush=True)
+        except OSError as exc:
+            print(f"no status page: port {self.cfg.port}: {exc}", flush=True)
+        try:
+            if server is not None:
+                server.serve_forever()
+            else:
+                self.procs.stop_event.wait()
         except KeyboardInterrupt:
             print("stopped", flush=True)
         finally:
             self.procs.terminate_all()
-            server.server_close()
+            if server is not None:
+                server.server_close()
+
+
+class _Rate:
+    """Events per second, refreshed every 2 s."""
+
+    def __init__(self) -> None:
+        self._t0 = time.monotonic()
+        self._n = 0
+        self._rate = 0.0
+
+    def count(self, now: float) -> float:
+        self._n += 1
+        if now - self._t0 >= 2.0:
+            self._rate = self._n / (now - self._t0)
+            self._t0, self._n = now, 0
+        return self._rate
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -1,22 +1,31 @@
 // ftoverlay: SteamVR background overlay for Frame Tint v2.
 //
-//   ./ftoverlay <panel width m> <distance m> <opacity 0..1> [poses] [sbs] [gaze]
+//   ./ftoverlay <panel width m> <distance m> <opacity 0..1> [poses] [stamped] [sbs] [gaze]
 //
 // Stdin protocols (little-endian):
 //   - "FTV1", w, h, w*h*4 RGBA bytes
 //   - "FTV2", w, h, pinned, 12 floats (3x4 head pose), w*h*4 RGBA bytes
 //   - "FTS1", w, h, pinned, 12 floats, uint32 slot (RGBA pixels in FT_SHM)
 //   - "FTL1", w, h, pinned, 12 floats, uint32 slot, ab_w, ab_h, shift_flags, float vivid, float pad
-//     (compact Lab-in-SHM composed directly on GPU via Vulkan compute shader when compiled with FT_HAS_VULKAN_COMPOSE)
+//     (compact Lab-in-SHM composed directly on GPU via the Vulkan compute shader)
+//   - "FTR1", like FTL1 without the two floats, then uint32 cam_w, cam_h, map_w, map_h
+//     (raw camera picture in SHM: straightening and contrast also run on the GPU; layout in compose.comp)
+//
+// If no picture arrives for FT_STALL_MS (default 250) the panel hides itself until the next one: a frozen picture of
+// the room in front of someone's eyes is worse than none.
 //
 // Stdout records (fixed 52-byte records when `poses` is passed):
-//   - "FTC1" + uint32 caps (bit 0 = GPU Lab->RGB compose available)
+//   - "FTC1" + uint32 caps (bit 0 = GPU Lab->RGB compose, bit 1 = FTR1); sent again if the GPU path fails later
 //   - "FTP1" + 12 floats (head pose, ~100 Hz)
+//   - "FTP2" + double CLOCK_MONOTONIC seconds, 6 floats (first two rows of the rotation), 3 floats (position):
+//     sent instead of FTP1 when `stamped` is passed
 //   - "FTE1" + 3 floats (valid, x/-z, y/-z gaze direction when `gaze` is passed)
 //   - "FTA1" (frame handed to SteamVR)
 //   - "FTT1" + float (1 = ON, 0 = OFF from dashboard or controller)
 //   - "FTQ1" (Quit pressed in dashboard)
-//   - "FTD1" + 5 floats (max_gap_ms, p95_gap_ms, avg_submit_ms, bad_poses, fps) every 4 s
+//   - "FTD1" + 6 floats (max_gap_ms, p95_gap_ms, avg_submit_ms, bad_poses, fps, avg_swap_ms) every 4 s
+//
+// Exit code 3 means "SteamVR or the user asked to stop"; anything else is a problem worth a restart.
 //
 // Overlay initialization & software canvas adapted from Passthrough PiP for Steam Frame (MIT, (c) 2026 Sippbox).
 #include <dirent.h>
@@ -29,6 +38,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -45,14 +55,15 @@
 #include "dash_ui.hpp"
 #include "openvr.h"
 
-#ifdef FT_HAS_VULKAN_COMPOSE
-#include "compose_spv.hpp"
-#endif
+#include "compose_spv.hpp"  // generated from compose.comp by scripts/build.sh
+
+static constexpr int kExitAsked = 3;
 
 static bool read_all(void *dst, size_t n) { return fread(dst, 1, n, stdin) == n; }
 
 struct ComposeParams {
   int32_t out_w, out_h, eye_w, eye_h, ab_w, ab_h, eye_shift, stereo;
+  int32_t raw = 0, mirror = 0, cam_w = 0, cam_h = 0, map_w = 0, map_h = 0;
 };
 
 struct Gpu {
@@ -193,13 +204,10 @@ struct Gpu {
     for (int i = 0; i < 2; i++)
       if (vkCreateFence(device, &fci, nullptr, &fences[i]) != VK_SUCCESS) return "fence failed";
 
-#ifdef FT_HAS_VULKAN_COMPOSE
     if (qf[family].queueFlags & VK_QUEUE_COMPUTE_BIT) InitCompute();
-#endif
     return nullptr;
   }
 
-#ifdef FT_HAS_VULKAN_COMPOSE
   void InitCompute() {
     VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     sm.codeSize = sizeof(kComposeSpv);
@@ -257,7 +265,6 @@ struct Gpu {
     if (vkAllocateDescriptorSets(device, &dsai, descSets) != VK_SUCCESS) return;
     computeReady = true;
   }
-#endif
 
   bool Size(int width, int height) {
     if (width == w && height == h) return true;
@@ -433,8 +440,25 @@ static std::atomic<bool> g_run{true};
 static std::atomic<bool> g_on{true};
 static std::atomic<bool> g_dirty{true};
 static std::atomic<uint32_t> g_bad_poses{0};
+static std::atomic<int64_t> g_last_picture_ms{0};
 static bool g_notes = false;
 static std::mutex g_vis_mu;
+static bool g_shown = false;  // guarded by g_vis_mu
+
+static double NowS() {  // the clock V4L2 stamps camera frames with
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+static int64_t NowMs() { return (int64_t)(NowS() * 1000.0); }
+
+static void SendCaps(uint32_t caps) {
+  if (!g_notes) return;
+  char rec[52] = {0};
+  memcpy(rec, "FTC1", 4);
+  memcpy(rec + 4, &caps, 4);
+  (void)!write(1, rec, sizeof rec);
+}
 
 struct GazeReader {
   float p00[2], p02[2], p11[2], p12[2];
@@ -468,16 +492,29 @@ struct GazeReader {
   }
 };
 
-static void PoseLoop(bool gaze) {
+static void PoseLoop(bool gaze, bool stamped) {
   GazeReader *gr = gaze ? new GazeReader() : nullptr;
   if (gr) fprintf(stderr, "overlay: sending eye gaze\n");
   while (g_run) {
+    if (!g_on) {  // switched off: nobody needs poses
+      usleep(50000);
+      continue;
+    }
     vr::TrackedDevicePose_t p{};
+    const double when = NowS();
     vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, &p, 1);
     if (p.bPoseIsValid) {
-      char rec[52];
-      memcpy(rec, "FTP1", 4);
-      memcpy(rec + 4, &p.mDeviceToAbsoluteTracking.m[0][0], 48);
+      char rec[52] = {0};
+      const auto &m = p.mDeviceToAbsoluteTracking.m;
+      if (stamped) {
+        const float f[9] = {m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[0][3], m[1][3], m[2][3]};
+        memcpy(rec, "FTP2", 4);
+        memcpy(rec + 4, &when, 8);
+        memcpy(rec + 12, f, sizeof f);
+      } else {
+        memcpy(rec, "FTP1", 4);
+        memcpy(rec + 4, &m[0][0], 48);
+      }
       if (write(1, rec, sizeof rec) != (ssize_t)sizeof rec) break;
     } else {
       g_bad_poses.fetch_add(1, std::memory_order_relaxed);
@@ -500,8 +537,10 @@ static void SetOn(vr::VROverlayHandle_t h, bool on, const char *how) {
     std::lock_guard<std::mutex> lk(g_vis_mu);
     g_on = on;
     g_dirty = true;
-    if (on) vr::VROverlay()->ShowOverlay(h);
-    else vr::VROverlay()->HideOverlay(h);
+    if (!on) {
+      vr::VROverlay()->HideOverlay(h);
+      g_shown = false;
+    }  // switching on shows nothing yet: the main loop shows the panel with the first fresh picture
   }
   fprintf(stderr, "overlay: Frame Tint switched %s from %s\n", on ? "ON" : "OFF", how);
   if (g_notes) {
@@ -510,6 +549,29 @@ static void SetOn(vr::VROverlayHandle_t h, bool on, const char *how) {
     float f = on ? 1.f : 0.f;
     memcpy(rec + 4, &f, 4);
     (void)!write(1, rec, sizeof rec);
+  }
+}
+
+// Hides the panel when pictures stop arriving, and leaves when SteamVR asks. It has a thread of its own because the
+// main loop cannot do either while it waits for the next picture.
+static void WatchLoop(vr::VROverlayHandle_t h, int stallMs) {
+  while (g_run) {
+    vr::VREvent_t ev;
+    while (vr::VRSystem()->PollNextEvent(&ev, sizeof ev))
+      if (ev.eventType == vr::VREvent_Quit) {
+        fprintf(stderr, "overlay: SteamVR requested exit\n");
+        vr::VROverlay()->HideOverlay(h);
+        _exit(kExitAsked);
+      }
+    {
+      std::lock_guard<std::mutex> lk(g_vis_mu);
+      if (g_shown && NowMs() - g_last_picture_ms > stallMs) {
+        vr::VROverlay()->HideOverlay(h);
+        g_shown = false;
+        fprintf(stderr, "overlay: no new picture for %d ms, panel hidden until the next one\n", stallMs);
+      }
+    }
+    usleep(20000);
   }
 }
 
@@ -522,7 +584,7 @@ static void SendTune(uint32_t action, float value) {
   (void)!write(1, rec, sizeof rec);
 }
 
-static void DashLoop(vr::VROverlayHandle_t view, std::string dir) {
+static void DashLoop(vr::VROverlayHandle_t view, std::string dir, bool gaze) {
   const std::string fontDir = dir + "/fonts";
   vr::IVROverlay *ov = vr::VROverlay();
   vr::VROverlayHandle_t dash = vr::k_ulOverlayHandleInvalid, thumb = vr::k_ulOverlayHandleInvalid;
@@ -550,8 +612,10 @@ static void DashLoop(vr::VROverlayHandle_t view, std::string dir) {
   if (getenv("FT_BALANCE")) st.balance = (float)atof(getenv("FT_BALANCE"));
   if (getenv("FT_STEADY")) st.steady = (float)atof(getenv("FT_STEADY"));
   if (getenv("FT_SOLID")) st.solid = strcmp(getenv("FT_SOLID"), "0") != 0;
-  if (getenv("FT_FOVEA")) st.fovea = strcmp(getenv("FT_FOVEA"), "0") != 0;
-  st.remote = getenv("FT_REMOTE") && getenv("FT_REMOTE")[0] != '\0';
+  st.remoteReady = st.remote = getenv("FT_REMOTE") && getenv("FT_REMOTE")[0] != '\0';
+  st.foveaReady = st.fovea = gaze;
+  if (getenv("FT_WEB_URL")) st.webUrl = getenv("FT_WEB_URL");
+  int64_t msgUntil = 0;
 
   // Scan <ROOT>/models in the same sorted order as pipeline.py so the dashboard shows the active model name.
   std::vector<std::string> models;
@@ -566,7 +630,7 @@ static void DashLoop(vr::VROverlayHandle_t view, std::string dir) {
         if (!okExt) continue;
         std::string low = fn;
         for (char &ch : low) ch = (char)tolower((unsigned char)ch);
-        if (low.find("fastsam") != std::string::npos) continue;
+        if (low.find("fastsam") != std::string::npos || low.find("edgesam") != std::string::npos) continue;
         models.push_back(fn);
       }
       closedir(md);
@@ -598,7 +662,7 @@ static void DashLoop(vr::VROverlayHandle_t view, std::string dir) {
           memcpy(rec, "FTQ1", 4);
           (void)!write(1, rec, sizeof rec);
         }
-        _exit(0);
+        _exit(kExitAsked);
       } else if (dashui::kVividDec.Hit(mx, my)) {
         st.vivid = clampf(st.vivid - 0.2f, 0.5f, 3.5f);
         SendTune(1, st.vivid);
@@ -624,13 +688,21 @@ static void DashLoop(vr::VROverlayHandle_t view, std::string dir) {
         SendTune(3, st.steady);
         g_dirty = true;
       } else if (dashui::kRemoteBtn.Hit(mx, my)) {
-        st.remote = !st.remote;
-        SendTune(4, st.remote ? 1.f : 0.f);
-        st.statusMsg = st.remote ? "Switched to PC GPU offload" : "Switched to headset model";
+        if (st.remoteReady) {
+          st.remote = !st.remote;
+          SendTune(4, st.remote ? 1.f : 0.f);
+          st.statusMsg = st.remote ? "Switched to PC GPU offload" : "Switched to headset model";
+        } else {
+          st.statusMsg = "No PC set up: add FT_REMOTE to frametint.conf";
+        }
         g_dirty = true;
       } else if (dashui::kFoveaBtn.Hit(mx, my)) {
-        st.fovea = !st.fovea;
-        SendTune(5, st.fovea ? 1.f : 0.f);
+        if (st.foveaReady) {
+          st.fovea = !st.fovea;
+          SendTune(5, st.fovea ? 1.f : 0.f);
+        } else {
+          st.statusMsg = "Eye tracking is off: set FT_FOVEA=1 and restart";
+        }
         g_dirty = true;
       } else if (dashui::kSolidBtn.Hit(mx, my)) {
         st.solid = !st.solid;
@@ -669,9 +741,14 @@ static void DashLoop(vr::VROverlayHandle_t view, std::string dir) {
         g_dirty = true;
       } else if (dashui::kSaveBtn.Hit(mx, my)) {
         SendTune(9, 1.f);
-        st.statusMsg = "Saved to frametint.conf!";
+        st.statusMsg = "Saving to frametint.conf";
         g_dirty = true;
       }
+    }
+    if (!st.statusMsg.empty()) {  // messages make way for the web address after 4 s
+      if (!msgUntil) msgUntil = NowMs() + 4000;
+      else if (g_dirty) msgUntil = NowMs() + 4000;
+      else if (NowMs() > msgUntil) st.statusMsg.clear(), msgUntil = 0, g_dirty = true;
     }
     if (g_dirty.exchange(false)) {
       st.on = g_on.load();
@@ -717,10 +794,10 @@ struct DeliveryDiag {
   Clock::time_point lastFrame{};
   bool hasLast = false;
   std::vector<float> gapsMs;
-  double sumSubmitMs = 0.0;
+  double sumSubmitMs = 0.0, sumSwapMs = 0.0;
   int count = 0;
 
-  void Record(double submitMs, bool sendNote) {
+  void Record(double submitMs, double swapMs, bool sendNote) {
     auto now = Clock::now();
     if (hasLast) {
       float gap = std::chrono::duration<float, std::milli>(now - lastFrame).count();
@@ -729,6 +806,7 @@ struct DeliveryDiag {
     lastFrame = now;
     hasLast = true;
     sumSubmitMs += submitMs;
+    sumSwapMs += swapMs;
     count++;
 
     double elapsed = std::chrono::duration<double>(now - winStart).count();
@@ -742,17 +820,18 @@ struct DeliveryDiag {
       float avgSubmit = (float)(sumSubmitMs / count);
       float fps = (float)(count / elapsed);
       uint32_t bad = g_bad_poses.exchange(0, std::memory_order_relaxed);
-      fprintf(stderr, "overlay diag: %.1f fps | gap p95 %.1f ms, max %.1f ms | submit %.2f ms | bad_poses %u\n",
-              fps, p95Gap, maxGap, avgSubmit, bad);
+      float avgSwap = (float)(sumSwapMs / count);
+      fprintf(stderr, "overlay diag: %.1f fps | gap p95 %.1f ms, max %.1f ms | submit %.2f ms, swap %.2f ms | bad_poses %u\n",
+              fps, p95Gap, maxGap, avgSubmit, avgSwap, bad);
       if (sendNote) {
         char rec[52] = {0};
         memcpy(rec, "FTD1", 4);
-        float vals[5] = {maxGap, p95Gap, avgSubmit, (float)bad, fps};
+        float vals[6] = {maxGap, p95Gap, avgSubmit, (float)bad, fps, avgSwap};
         memcpy(rec + 4, vals, sizeof vals);
         (void)!write(1, rec, sizeof rec);
       }
       gapsMs.clear();
-      sumSubmitMs = 0.0;
+      sumSubmitMs = sumSwapMs = 0.0;
       count = 0;
       winStart = now;
     }
@@ -795,9 +874,10 @@ int main(int argc, char **argv) {
           useGpu ? "Vulkan texture path" : "FALLBACK SetOverlayRaw", gpu.computeReady ? "ON" : "OFF");
   if (gerr) fprintf(stderr, "overlay: Vulkan init said: %s\n", gerr);
 
-  bool wantPoses = false, sbs = false, wantGaze = false;
+  bool wantPoses = false, stamped = false, sbs = false, wantGaze = false;
   for (int i = 4; i < argc; i++) {
     if (!strcmp(argv[i], "poses")) wantPoses = true;
+    if (!strcmp(argv[i], "stamped")) stamped = true;
     if (!strcmp(argv[i], "sbs")) sbs = true;
     if (!strcmp(argv[i], "gaze")) wantGaze = true;
   }
@@ -808,16 +888,12 @@ int main(int argc, char **argv) {
   }
 
   g_notes = wantPoses;
-  if (wantPoses) {
-    char capRec[52] = {0};
-    memcpy(capRec, "FTC1", 4);
-    uint32_t caps = gpu.computeReady ? 1u : 0u;
-    memcpy(capRec + 4, &caps, 4);
-    (void)!write(1, capRec, sizeof capRec);
-  }
+  SendCaps(gpu.computeReady ? 3u : 0u);
 
   std::thread poseThread;
-  if (wantPoses) poseThread = std::thread(PoseLoop, wantGaze);
+  if (wantPoses) poseThread = std::thread(PoseLoop, wantGaze, stamped);
+  const int stallMs = getenv("FT_STALL_MS") ? std::max(50, atoi(getenv("FT_STALL_MS"))) : 250;
+  std::thread watchThread(WatchLoop, h, stallMs);
 
   std::thread inputThread, dashThread;
   {
@@ -831,7 +907,7 @@ int main(int argc, char **argv) {
       if (realpath(dir.c_str(), real)) dir = real;
       std::string manifest = dir + "/input/actions.json";
       if (access(manifest.c_str(), R_OK) == 0) inputThread = std::thread(InputLoop, h, manifest);
-      dashThread = std::thread(DashLoop, h, dir);
+      dashThread = std::thread(DashLoop, h, dir, wantGaze);
     }
   }
 
@@ -853,7 +929,6 @@ int main(int argc, char **argv) {
 
   std::vector<uint8_t> pixels;
   DeliveryDiag diag;
-  bool shown = false;
   long frames = 0;
   int lastErr = -1;
 
@@ -862,15 +937,20 @@ int main(int argc, char **argv) {
     uint32_t wh[2];
     if (!read_all(magic, 4) || !read_all(wh, 8)) break;
     const bool l1 = !memcmp(magic, "FTL1", 4);
+    const bool r1 = !memcmp(magic, "FTR1", 4);
     const bool s1 = !memcmp(magic, "FTS1", 4);
-    const bool v2 = l1 || s1 || !memcmp(magic, "FTV2", 4);
+    const bool v2 = l1 || r1 || s1 || !memcmp(magic, "FTV2", 4);
 
     uint32_t hasPose = 0, which = 0, abW = 0, abH = 0, shiftFlags = 0;
+    uint32_t rawDims[4] = {0, 0, 0, 0};  // cam_w, cam_h, map_w, map_h
     float hp[12], extra[2] = {0, 0};
     if (v2 && (!read_all(&hasPose, 4) || !read_all(hp, 48))) break;
     if (s1 && !read_all(&which, 4)) break;
     if (l1 && (!read_all(&which, 4) || !read_all(&abW, 4) || !read_all(&abH, 4) || !read_all(&shiftFlags, 4) ||
                !read_all(extra, 8)))
+      break;
+    if (r1 && (!read_all(&which, 4) || !read_all(&abW, 4) || !read_all(&abH, 4) || !read_all(&shiftFlags, 4) ||
+               !read_all(rawDims, 16)))
       break;
 
     if ((!v2 && memcmp(magic, "FTV1", 4)) || wh[0] == 0 || wh[1] == 0 || wh[0] > 4096 || wh[1] > 4096) {
@@ -880,7 +960,7 @@ int main(int argc, char **argv) {
 
     const size_t slotBytes = (size_t)wh[0] * wh[1] * 4;
     const uint8_t *px = nullptr;
-    if (s1 || l1) {
+    if (s1 || l1 || r1) {
       if (!shm || ((size_t)which + 1) * slotBytes > shmSize) {
         fprintf(stderr, "PROBLEM (overlay): shared slot %u out of range\n", which);
         break;
@@ -892,65 +972,82 @@ int main(int argc, char **argv) {
       px = pixels.data();
     }
 
-    vr::VREvent_t ev;
-    bool quit = false;
-    while (vr::VRSystem()->PollNextEvent(&ev, sizeof ev))
-      if (ev.eventType == vr::VREvent_Quit) quit = true;
-    if (quit) {
-      fprintf(stderr, "overlay: SteamVR requested exit\n");
-      break;
-    }
-
+    // Everything slow happens first: copying, fence waits and GPU submission.
     auto tSubmit0 = DeliveryDiag::Clock::now();
-    if (v2 && hasPose) {
-      vr::HmdMatrix34_t a;
-      for (int r = 0; r < 3; r++) {
-        for (int c = 0; c < 3; c++) a.m[r][c] = hp[r * 4 + c];
-        a.m[r][3] = hp[r * 4 + 3] - hp[r * 4 + 2] * dist;
-      }
-      ov->SetOverlayTransformAbsolute(h, vr::TrackingUniverseStanding, &a);
-    } else {
-      ov->SetOverlayTransformTrackedDeviceRelative(h, vr::k_unTrackedDeviceIndex_Hmd, &m);
-    }
-
     vr::Texture_t tex{};
     bool ok = false;
-    if (l1 && useGpu && gpu.computeReady) {
-      int isStereo = (int)((shiftFlags >> 16) & 1u);
-      int eyeShift = (int)(shiftFlags & 0xFFFFu);
-      int eyeW = isStereo ? (int)wh[0] / 2 : (int)wh[0];
-      int eyeH = (int)wh[1];
-      size_t labBytes = (size_t)(isStereo ? 2 : 1) * ((size_t)eyeW * eyeH + (size_t)abW * abH * 2);
-      ComposeParams pc{(int)wh[0], (int)wh[1], eyeW, eyeH, (int)abW, (int)abH, eyeShift, isStereo};
-      ok = gpu.ComposeLab(px, labBytes, pc, &tex);
-    } else if (!l1 && useGpu) {
+    if ((l1 || r1) && useGpu && gpu.computeReady) {
+      const bool sane = abW > 0 && abH > 0 && abW <= 4096 && abH <= 4096 &&
+                        (!r1 || (rawDims[0] > 0 && rawDims[0] <= 4096 && rawDims[1] > 0 && rawDims[1] <= 4096 &&
+                                 rawDims[2] > 1 && rawDims[2] <= 1024 && rawDims[3] > 1 && rawDims[3] <= 1024));
+      ComposeParams pc{};
+      pc.stereo = (int)((shiftFlags >> 16) & 1u);
+      pc.mirror = (int)((shiftFlags >> 17) & 1u);
+      pc.eye_shift = (int)(shiftFlags & 0xFFFFu);
+      pc.out_w = (int)wh[0], pc.out_h = (int)wh[1];
+      pc.eye_w = pc.stereo ? (int)wh[0] / 2 : (int)wh[0], pc.eye_h = (int)wh[1];
+      pc.ab_w = (int)abW, pc.ab_h = (int)abH;
+      pc.raw = r1;
+      pc.cam_w = (int)rawDims[0], pc.cam_h = (int)rawDims[1], pc.map_w = (int)rawDims[2], pc.map_h = (int)rawDims[3];
+      const auto pad4 = [](size_t n) { return (n + 3) & ~(size_t)3; };
+      const size_t abBytes = (size_t)abW * abH * 2;
+      const size_t eyeBytes = r1 ? pad4((size_t)rawDims[2] * rawDims[3] * 8 + 64 * 256 + (size_t)rawDims[0] * rawDims[1]) + pad4(abBytes)
+                                 : (size_t)pc.eye_w * pc.eye_h + abBytes;
+      ok = sane && gpu.ComposeLab(px, eyeBytes * (pc.stereo && !pc.mirror ? 2 : 1), pc, &tex);
+      if (!ok) {  // tell the sender to go back to finished RGBA pictures
+        fprintf(stderr, "overlay: GPU compose failed, asking for finished pictures instead\n");
+        gpu.computeReady = false;
+        SendCaps(0);
+      }
+    } else if (!l1 && !r1 && useGpu) {
       ok = gpu.Upload(px, (int)wh[0], (int)wh[1], &tex);
     }
 
+    // Then picture and panel position change right after each other. SteamVR has no call that changes both at once, and
+    // whatever it draws in between shows one picture at the other one's place: a jump of the whole view while turning.
+    bool handed = true;
     if (ok) {
       oe = ov->SetOverlayTexture(h, &tex);
-    } else if (!l1) {
+    } else if (!l1 && !r1) {
       if (useGpu) {
         fprintf(stderr, "overlay: Vulkan upload failed, switching to fallback\n");
         useGpu = false;
       }
       oe = ov->SetOverlayRaw(h, (void *)px, wh[0], wh[1], 4);
+    } else {
+      handed = false;
     }
-    double submitMs = std::chrono::duration<double, std::milli>(DeliveryDiag::Clock::now() - tSubmit0).count();
+    auto tSwap1 = DeliveryDiag::Clock::now();
+    if (handed) {
+      if (v2 && hasPose) {
+        vr::HmdMatrix34_t a;
+        for (int r = 0; r < 3; r++) {
+          for (int c = 0; c < 3; c++) a.m[r][c] = hp[r * 4 + c];
+          a.m[r][3] = hp[r * 4 + 3] - hp[r * 4 + 2] * dist;
+        }
+        ov->SetOverlayTransformAbsolute(h, vr::TrackingUniverseStanding, &a);
+      } else {
+        ov->SetOverlayTransformTrackedDeviceRelative(h, vr::k_unTrackedDeviceIndex_Hmd, &m);
+      }
+    }
+    using Ms = std::chrono::duration<double, std::milli>;
+    const double submitMs = Ms(tSwap1 - tSubmit0).count();                       // copy + GPU + SteamVR accepting it
+    const double swapMs = Ms(DeliveryDiag::Clock::now() - tSwap1).count();  // new picture, old place
 
     if ((int)oe != lastErr) {
       fprintf(stderr, "overlay: frame %ld: SteamVR said %s\n", frames, ov->GetOverlayErrorNameFromEnum(oe));
       lastErr = (int)oe;
     }
-    {
+    if (handed && oe == vr::VROverlayError_None) {
       std::lock_guard<std::mutex> lk(g_vis_mu);
-      if (g_on && (!shown || !ov->IsOverlayVisible(h))) {
+      g_last_picture_ms = NowMs();
+      if (g_on && (!g_shown || !ov->IsOverlayVisible(h))) {
         ov->ShowOverlay(h);
-        shown = true;
+        g_shown = true;
       }
     }
     frames++;
-    diag.Record(submitMs, wantPoses);
+    diag.Record(submitMs, swapMs, wantPoses);
     if (wantPoses) {
       char note[52] = {0};
       memcpy(note, "FTA1", 4);
@@ -960,6 +1057,7 @@ int main(int argc, char **argv) {
 
   fprintf(stderr, "overlay: stopped after %ld frames\n", frames);
   g_run = false;
+  watchThread.join();
   if (poseThread.joinable()) poseThread.join();
   if (inputThread.joinable()) inputThread.join();
   if (dashThread.joinable()) dashThread.join();

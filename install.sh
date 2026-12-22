@@ -3,14 +3,24 @@
 # Run ON THE STEAM FRAME (Desktop Mode terminal or SSH):
 #   bash install.sh                 # build & install (no root required)
 #   bash install.sh --restart       # also restart SteamVR at the end so the camera driver loads immediately
+#   bash install.sh --pc ADDRESS    # get colors from pc/colorize_server.py on this PC (several addresses: a,b,c)
 # Override install path with FT_HOME=/some/folder.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
 AUTO_RESTART=0
-for arg in "$@"; do
-  [ "$arg" = "--restart" ] && AUTO_RESTART=1
+PC=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --restart) AUTO_RESTART=1 ;;
+    --pc) PC="${2:-}"; shift ;;
+    *) echo "PROBLEM: unknown option $1" >&2; exit 1 ;;
+  esac
+  shift || true
 done
+if [ -n "$PC" ] && ! [[ "$PC" =~ ^[A-Za-z0-9._-]+(:[0-9]+)?(,[A-Za-z0-9._-]+(:[0-9]+)?)*$ ]]; then
+  echo "PROBLEM: --pc needs an address like 192.168.1.20:8765" >&2; exit 1
+fi
 
 ROOT="${FT_HOME:-$HOME/.local/share/frametint}"
 BIN="$HOME/.local/bin"
@@ -48,6 +58,11 @@ cp -rf src/frametint "$ROOT/lib/"
 cp -f src/server/*.py "$ROOT/lib/"
 cp -rf share/. "$ROOT/share/"
 [ -f "$CFG/frametint.conf" ] || cp config/frametint.conf "$CFG/frametint.conf"
+if [ -n "$PC" ]; then
+  sed -i -e '/^[[:space:]]*FT_REMOTE=/d' -e '$a\' "$CFG/frametint.conf"  # $a\ ends the last line if it was not
+  printf 'FT_REMOTE=%s\n' "$PC" >> "$CFG/frametint.conf"
+  echo "colors will come from the PC at $PC"
+fi
 install -m 755 launcher/frametint-start launcher/frametint-stop "$BIN/"
 sed "s#@BIN@#$BIN#; s#@ROOT@#$ROOT#" launcher/frametint.desktop.in > "$APPS/frametint.desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null || true
@@ -88,7 +103,7 @@ if [ "$AUTO_RESTART" -eq 1 ]; then
   echo "== Restarting SteamVR so the camera driver loads..."
   XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
     systemctl --user restart steamvr.service
-  echo "DONE! Put the headset on, launch 'Frame Tint', and open http://$(hostname):8000 to tweak settings."
+  echo "DONE! Put the headset on and launch 'Frame Tint'. Its SteamVR dashboard panel shows the web address for tweaking settings."
 else
   cat <<EOF
 
@@ -97,7 +112,8 @@ DONE! Next steps:
        XDG_RUNTIME_DIR=/run/user/\$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/\$(id -u)/bus systemctl --user restart steamvr.service
      (Or re-run with: bash install.sh --restart)
   2. Put the headset on and launch "Frame Tint" from SteamVR's Launch Program list.
-  3. Open http://$(hostname):8000 in a browser on your PC or phone to tweak colors, models, and presets live!
+  3. To tweak colors, models, and presets from a PC or phone, open the web address (with its key) that the Frame Tint
+     panel in the SteamVR dashboard shows. It is also in the log.
 
 Settings: $CFG/frametint.conf     Log: ~/.local/state/frametint/frametint.log     Models: $ROOT/models
 EOF

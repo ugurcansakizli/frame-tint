@@ -6,6 +6,7 @@ import collections
 import json
 import math
 import os
+import statistics
 import threading
 from typing import Any, Sequence
 
@@ -27,9 +28,35 @@ def load_calibration(extra_paths: Sequence[str] = ()) -> dict[str, Any]:
     raise FileNotFoundError("no lens calibration found (/persist/xrservice.json)")
 
 
-def make_right_maps(cal: dict[str, Any], camera_index: int, w: int, h: int, view_deg: float):
-    """Build OpenCV fisheye undistort/rectify maps for the primary (right) camera."""
+def _fisheye_maps(K, D, R, w: int, h: int, view_deg: float, halved: bool, grid: tuple[int, int] | None):
+    """Rectify maps for a w x h picture.
+
+    halved: the camera picture was shrunk to half size first (cheap antialiasing for small outputs).
+    grid=(gw, gh): instead of one entry per pixel, float32 (gh, gw, 2) camera positions at gw x gh evenly spaced points
+    from the picture's first pixel to one past its last; the GPU interpolates between them.
+    """
     import cv2
+    import numpy as np
+
+    f = focal_length(w, view_deg)
+    if halved:
+        K = K.copy()
+        K[:2] *= 0.5
+        K[:2, 2] -= 0.25  # pixel centers: half-size pixel i covers full-size pixels 2i and 2i+1
+    Kn = np.array([[f, 0, w / 2.0], [0, f, h / 2.0], [0, 0, 1.0]], np.float64)
+    if grid is None:
+        return cv2.fisheye.initUndistortRectifyMap(K, D, R, Kn, (w, h), cv2.CV_16SC2)
+    gw, gh = grid
+    Kn[0] *= (gw - 1) / w
+    Kn[1] *= (gh - 1) / h
+    mx, my = cv2.fisheye.initUndistortRectifyMap(K, D, R, Kn, (gw, gh), cv2.CV_32FC1)
+    return np.dstack([mx, my]).astype(np.float32)
+
+
+def make_right_maps(
+    cal: dict[str, Any], camera_index: int, w: int, h: int, view_deg: float, *, halved: bool = False, grid=None
+):
+    """Build OpenCV fisheye undistort/rectify maps for the primary (right) camera."""
     import numpy as np
 
     cam = cal["cameras"][camera_index]
@@ -44,17 +71,16 @@ def make_right_maps(cal: dict[str, Any], camera_index: int, w: int, h: int, view
     y = np.cross(z, x)
     C = np.stack([x, y, z], axis=1)
     V = np.array([[-1, 0, 0], [0, -1, 0], [0, 0, 1]], np.float64).T
-    f = focal_length(w, view_deg)
-    Kn = np.array([[f, 0, w / 2.0], [0, f, h / 2.0], [0, 0, 1.0]], np.float64)
-    return cv2.fisheye.initUndistortRectifyMap(K, D, (C.T @ V).T, Kn, (w, h), cv2.CV_16SC2)
+    return _fisheye_maps(K, D, (C.T @ V).T, w, h, view_deg, halved, grid)
 
 
-def make_left_maps(cal: dict[str, Any], right_index: int, w: int, h: int, view_deg: float):
+def make_left_maps(
+    cal: dict[str, Any], right_index: int, w: int, h: int, view_deg: float, *, halved: bool = False, grid=None
+):
     """Build rectify maps for the left front camera (index 1) aligned with the right view.
 
     Uses cad[right] @ cameras[1].extrinsics because cad[1] is ~3.3 deg off on Steam Frame.
     """
-    import cv2
     import numpy as np
 
     def _axes(obj):
@@ -68,9 +94,20 @@ def make_left_maps(cal: dict[str, Any], right_index: int, w: int, h: int, view_d
     kb = next(i for i in cal["cameras"][1]["intrinsics"] if i.get("cameraModel") == "kb")
     K = np.array([[kb["fx"], 0, kb["cx"]], [0, kb["fy"], kb["cy"]], [0, 0, 1]], np.float64)
     D = np.array([kb.get("k1", 0), kb.get("k2", 0), kb.get("k3", 0), kb.get("k4", 0)], np.float64)
-    f = focal_length(w, view_deg)
-    Kn = np.array([[f, 0, w / 2.0], [0, f, h / 2.0], [0, 0, 1.0]], np.float64)
-    return cv2.fisheye.initUndistortRectifyMap(K, D, np.diag([-1.0, -1.0, 1.0]) @ C1, Kn, (w, h), cv2.CV_16SC2)
+    return _fisheye_maps(K, D, np.diag([-1.0, -1.0, 1.0]) @ C1, w, h, view_deg, halved, grid)
+
+
+class SmallView:
+    """Straightened work-size picture straight from the camera: halve (cheap antialiasing), then remap."""
+
+    def __init__(self, halved_maps) -> None:
+        self._maps = halved_maps
+
+    def __call__(self, raw):
+        import cv2
+
+        h, w = raw.shape
+        return cv2.remap(cv2.resize(raw, (w // 2, h // 2), interpolation=cv2.INTER_AREA), *self._maps, cv2.INTER_LINEAR)
 
 
 def rotation_homography(K, Ki, R_from, R_to):
@@ -151,6 +188,37 @@ def slerp_rotation(R0, R1, alpha: float):
     return rows
 
 
+class FrameClock:
+    """Turns a camera frame's own timestamp into "when it usually reaches us", without the arrival jitter.
+
+    The camera and the head tracker are compared at (arrival time - FT_POSE_LAG). Arrival wobbles by several ms whenever
+    another thread holds the interpreter, and at 200 deg/s each ms is 0.2 deg. The time from exposure to arrival is
+    nearly constant, so its median is added to the exposure time instead. FT_POSE_LAG keeps its meaning, and it does not
+    matter which clock the camera uses.
+    """
+
+    LATE = 0.1  # seconds
+
+    def __init__(self, maxlen: int = 61) -> None:
+        self._delay: collections.deque[float] = collections.deque(maxlen=maxlen)
+        self._late = 0
+
+    def arrival(self, ts: float, now: float) -> float | None:
+        """Smoothed arrival time of a frame, or None if it sat in a queue so long that it should be dropped."""
+        delay = now - ts
+        if self._delay:
+            usual = statistics.median(self._delay)
+            if delay > usual + self.LATE:
+                self._late += 1
+                if self._late < 8:
+                    return None
+            if abs(delay - usual) > self.LATE:  # the camera restarted or its clock changed
+                self._delay.clear()
+        self._late = 0
+        self._delay.append(delay)
+        return ts + statistics.median(self._delay)
+
+
 class PoseBuffer:
     """Thread-safe ring buffer of (timestamp, R_3x3, pos_3) with SLERP interpolation.
 
@@ -161,19 +229,25 @@ class PoseBuffer:
     def __init__(self, maxlen: int = 256, max_age: float = 0.25):
         self._buf: collections.deque[tuple[float, Any, Any]] = collections.deque(maxlen=maxlen)
         self._max_age = max_age
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
 
     def push(self, t: float, R, pos) -> None:
         with self._lock:
             self._buf.append((t, R, pos))
+            self._lock.notify_all()
 
     def latest(self) -> tuple[float, Any, Any] | None:
         with self._lock:
             return self._buf[-1] if self._buf else None
 
-    def sample_at(self, t: float) -> tuple[float, Any, Any] | None:
-        """Return interpolated (t_effective, R, pos) at timestamp t, or None if stale."""
+    def sample_at(self, t: float, wait: float = 0.0) -> tuple[float, Any, Any] | None:
+        """Return interpolated (t_effective, R, pos) at timestamp t, or None if stale.
+
+        If poses are flowing but none as new as t has arrived yet, wait up to `wait` seconds for one.
+        """
         with self._lock:
+            if wait > 0.0 and self._buf and t - 0.05 < self._buf[-1][0] < t:
+                self._lock.wait_for(lambda: self._buf[-1][0] >= t, timeout=wait)
             if not self._buf:
                 return None
             items = list(self._buf)

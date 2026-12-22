@@ -1,9 +1,18 @@
 #version 450
 // Vulkan compute shader for Frame Tint v2:
-// Combines full-resolution uint8 grayscale luminance with half-resolution CIE Lab (a, b),
+// Combines full-resolution uint8 grayscale luminance with low-resolution CIE Lab (a, b),
 // performs Lab -> sRGB conversion, and optionally assembles side-by-side stereo with IPD eye shift.
+// After changing this file run scripts/build.sh with glslangValidator or glslc installed: it refreshes the
+// checked-in src/overlay/compose_spv.hpp, which is what headsets without a shader compiler use.
 //
-// Input storage buffer layout (FTL1):
+// Input storage buffer layout, raw == 1 (FTR1, the camera picture is straightened here). Per eye, right eye first,
+// every part padded to 4 bytes:
+//   map_w*map_h * 2 float32 : camera pixel (x, y) seen at evenly spaced points of the output picture
+//   64 * 256 uint8          : brightness curves of an 8x8 tile grid (contrast stretch + CLAHE)
+//   cam_w*cam_h uint8       : camera picture
+//   ab_w*ab_h*2 uint8       : (a+128, b+128) interleaved
+//
+// Input storage buffer layout, raw == 0 (FTL1):
 //   [0 .. eye_w*eye_h)                         : right eye uint8 gray
 //   [eye_w*eye_h .. + ab_w*ab_h*2)             : right eye uint8 (a+128, b+128) interleaved
 //   if stereo != 0:
@@ -27,6 +36,12 @@ layout(push_constant) uniform Params {
     int ab_h;
     int eye_shift;
     int stereo;
+    int raw;
+    int mirror;  // raw stereo only: no left picture, show the right camera to both eyes
+    int cam_w;
+    int cam_h;
+    int map_w;
+    int map_h;
 } pc;
 
 float read_u8(int byte_idx) {
@@ -92,6 +107,47 @@ vec2 sample_ab(int base_off, float u, float v) {
     return mix(top, bot, wy) - vec2(128.0);
 }
 
+int pad4(int n) { return (n + 3) & ~3; }
+
+vec2 map_node(int base_word, int i, int j) {
+    int k = base_word + (j * pc.map_w + i) * 2;
+    return vec2(uintBitsToFloat(words[k]), uintBitsToFloat(words[k + 1]));
+}
+
+float cam_px(int base, int x, int y) {
+    return (x < 0 || y < 0 || x >= pc.cam_w || y >= pc.cam_h) ? 0.0 : read_u8(base + y * pc.cam_w + x);
+}
+
+// Straightened, contrast-corrected brightness [0..1] of output pixel (px, py) of one eye.
+float raw_gray(int eye_base, int px, int py) {
+    int lut_off = eye_base + pc.map_w * pc.map_h * 8;
+    int cam_off = lut_off + 64 * 256;
+
+    vec2 g = vec2(float(px) * float(pc.map_w - 1) / float(pc.eye_w), float(py) * float(pc.map_h - 1) / float(pc.eye_h));
+    ivec2 n = ivec2(floor(g));
+    vec2 f = g - vec2(n);
+    int mb = eye_base >> 2;
+    vec2 c = mix(mix(map_node(mb, n.x, n.y), map_node(mb, n.x + 1, n.y), f.x),
+                 mix(map_node(mb, n.x, n.y + 1), map_node(mb, n.x + 1, n.y + 1), f.x), f.y);
+
+    ivec2 q = ivec2(floor(c));
+    vec2 w = c - vec2(q);
+    float v = mix(mix(cam_px(cam_off, q.x, q.y), cam_px(cam_off, q.x + 1, q.y), w.x),
+                  mix(cam_px(cam_off, q.x, q.y + 1), cam_px(cam_off, q.x + 1, q.y + 1), w.x), w.y);
+    int level = clamp(int(v + 0.5), 0, 255);
+
+    vec2 t = vec2(float(px) * 8.0 / float(pc.eye_w), float(py) * 8.0 / float(pc.eye_h)) - 0.5;
+    ivec2 t0 = ivec2(floor(t));
+    vec2 tw = t - vec2(t0);
+    ivec2 lo = clamp(t0, ivec2(0), ivec2(7));
+    ivec2 hi = clamp(t0 + 1, ivec2(0), ivec2(7));
+    float a = read_u8(lut_off + (lo.y * 8 + lo.x) * 256 + level);
+    float b = read_u8(lut_off + (lo.y * 8 + hi.x) * 256 + level);
+    float d = read_u8(lut_off + (hi.y * 8 + lo.x) * 256 + level);
+    float e = read_u8(lut_off + (hi.y * 8 + hi.x) * 256 + level);
+    return mix(mix(a, b, tw.x), mix(d, e, tw.x), tw.y) / 255.0;
+}
+
 void main() {
     int gx = int(gl_GlobalInvocationID.x);
     int gy = int(gl_GlobalInvocationID.y);
@@ -99,6 +155,9 @@ void main() {
 
     int l_size = pc.eye_w * pc.eye_h;
     int ab_size = pc.ab_w * pc.ab_h * 2;
+
+    int raw_eye = pad4(pc.map_w * pc.map_h * 8 + 64 * 256 + pc.cam_w * pc.cam_h) + pad4(ab_size);
+    int eye_base = 0;
 
     int sx = gx;
     int l_off = 0;
@@ -110,6 +169,7 @@ void main() {
             sx = gx + pc.eye_shift;
             l_off = l_size + ab_size;
             ab_off = l_off + l_size;
+            eye_base = pc.mirror != 0 ? 0 : raw_eye;
         } else {
             // Right half -> right eye (shifted right by eye_shift)
             sx = (gx - pc.eye_w) - pc.eye_shift;
@@ -122,7 +182,13 @@ void main() {
         }
     }
 
-    float gray = read_u8(l_off + gy * pc.eye_w + sx) / 255.0;
+    float gray;
+    if (pc.raw != 0) {
+        gray = raw_gray(eye_base, sx, gy);
+        ab_off = eye_base + raw_eye - pad4(ab_size);
+    } else {
+        gray = read_u8(l_off + gy * pc.eye_w + sx) / 255.0;
+    }
     float L = srgb_gray_to_L(gray);
     vec2 ab = sample_ab(ab_off, (float(sx) + 0.5) / float(pc.eye_w), (float(gy) + 0.5) / float(pc.eye_h));
     vec3 rgb = lab_to_srgb(L, ab.x, ab.y);

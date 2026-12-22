@@ -10,6 +10,7 @@ if [ -f "$PIDF" ]; then
   fi
   rm -f "$PIDF"
 fi
+pkill -CONT -u "$(id -u)" -f '/bin/ftgrab ' 2>/dev/null   # frozen while the panel is switched off; it must run to be stopped
 pkill -u "$(id -u)" -x ftoverlay 2>/dev/null
 pkill -u "$(id -u)" -x ftgrab 2>/dev/null
 pkill -u "$(id -u)" -f '/bin/ftgrab ' 2>/dev/null   # a grabber that restarted itself (after the cameras restarted) is named "exe"

@@ -49,7 +49,7 @@ Frame Tint uses an optional segmentation pass (`FT_THINGS=1`) so each object get
 | Model | Architecture | Paradigm | CPU Behavior | License | Notes |
 |---|---|---|---|---|---|
 | **FastSAM-s** *(shipped default)* | YOLOv8-seg CNN (11.8M params) | **Single-shot prompt-free** (segments whole frame in 1 pass) | ~340 ms (1 fast core) / ~550 ms (2 slow cores) | Check `THIRD_PARTY_NOTICES.md` (Ultralytics AGPL-3.0 / FastSAM Apache-2.0) | **Best fit for Frame Tint's full-frame outline pass** |
-| **EdgeSAM** | Pure CNN / RepViT (9.6M params) | Prompt-based (point/box) | 2–7× faster than MobileSAM on edge CPUs | Apache-2.0 | Great candidate if future versions add **gaze-prompted** single-object segmentation |
+| **EdgeSAM** | Pure CNN / RepViT (9.6M params) | Prompt-based (point/box) | Outlining everything (up to 20 points, 384 px): about 3.5× the time of FastSAM-s on a PC (190 vs 54 ms), with the same color accuracy on 5 photos and their mirror images (error 20.5 vs 20.3); a single point: about the same time | **S-Lab License 1.0: non-commercial only** | Supported: make the files with `tools/export_edgesam.py`, then `FT_THINGS_MODEL=edgesam-encoder.onnx`. Not included because of its license |
 | **MobileSAM** | TinyViT (9.7M params) | Prompt-based (point/box) | Slower than EdgeSAM on CPU due to ViT attention | Apache-2.0 | Standard SAM compatibility |
 
 If you want a cooler headset or want to avoid FastSAM's licensing ambiguity, set `FT_THINGS=0` in `frametint.conf`—Frame Tint will still snap colors cleanly to image edges using its fast CPU watershed + guided filter pass.

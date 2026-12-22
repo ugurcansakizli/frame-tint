@@ -3,7 +3,8 @@
 //   ./ftgrab <camera index> <frame count (0 = stream)> <output folder> [every Nth]
 //
 // When <frame count> is 0, every long-exposure frame is written to stdout as a 24-byte header
-// ("FTG1", uint32 w, uint32 h, uint32 seq, double timestamp) followed by w*h uint8 gray bytes.
+// ("FTG1", uint32 w, uint32 h, uint32 seq, double timestamp) followed by w*h uint8 gray bytes. The timestamp is the
+// camera's own capture time (CLOCK_MONOTONIC), so it does not depend on how late this program or its reader woke up.
 //
 // Buffer access (no root required):
 //   - XRService captures tracking cameras into V4L2 dma-buf buffers.
@@ -50,6 +51,12 @@ static double now_s(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+// The kernel's capture time if it is on our clock and believable, otherwise the time we noticed the frame.
+static double frame_time(uint32_t flags, double captured, double noticed) {
+  const int mono = (flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+  return mono && captured <= noticed && noticed - captured < 0.5 ? captured : noticed;
 }
 
 static int query_buf(int vfd, int i, struct v4l2_buffer *b, struct v4l2_plane *pl) {
@@ -241,6 +248,7 @@ int main(int argc, char **argv) {
   }
 
   double last_ts = newest;
+  double period = 0, next_due = 0;  // seconds between exposures, and when the next one should show up
   uint32_t prev_seq = 0;
   float prev_mean = -1.f, recent_long = 0.f;
   int long_parity = -1, dim_run = 0;
@@ -257,7 +265,7 @@ int main(int argc, char **argv) {
     }
 
     int best = -1;
-    uint32_t best_seq = 0;
+    uint32_t best_seq = 0, best_flags = 0;
     double best_ts = 0;
     for (int i = 0; i < nbuf; i++) {
       if (!query_buf(vfd, i, &b, pl) || pl[0].m.fd != xrfd[i])
@@ -267,16 +275,26 @@ int main(int argc, char **argv) {
         best = i;
         best_seq = b.sequence;
         best_ts = bt;
+        best_flags = b.flags;
       }
     }
     if (best < 0) {
-      usleep(paused ? 20000 : 1000);
+      // Sleep until just before the next exposure is due instead of asking the kernel about every buffer each millisecond.
+      double wait = next_due - 0.002 - now_s();
+      if (paused) usleep(20000);
+      else if (wait > 0.001) usleep((useconds_t)((wait < 0.02 ? wait : 0.02) * 1e6));
+      else usleep(1000);
       continue;
     }
     if (paused) {
       paused = 0;
       fprintf(stderr, "camera live again\n");
     }
+    if (prev_seq && best_seq > prev_seq && best_seq - prev_seq < 4) {
+      double gap = (best_ts - last_ts) / (best_seq - prev_seq);
+      if (gap > 0.004 && gap < 0.1) period = period > 0 ? period + (gap - period) * 0.1 : gap;
+    }
+    next_due = period > 0 ? t + period : 0;
     last_ts = best_ts;
     last_frame = t;
 
@@ -342,7 +360,7 @@ int main(int argc, char **argv) {
         char magic[4];
         uint32_t w, h, seq;
         double ts;
-      } hd = {{'F', 'T', 'G', '1'}, (uint32_t)w, (uint32_t)h, best_seq, t};
+      } hd = {{'F', 'T', 'G', '1'}, (uint32_t)w, (uint32_t)h, best_seq, frame_time(best_flags, best_ts, t)};
       if (fwrite(&hd, sizeof hd, 1, stdout) != 1 || fwrite(copy, 1, (size_t)w * (size_t)h, stdout) != (size_t)w * (size_t)h ||
           fflush(stdout)) {
         free(copy);
